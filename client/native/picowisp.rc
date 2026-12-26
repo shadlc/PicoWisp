@@ -1,0 +1,30 @@
+#include "resource.h"
+
+IDI_PICOWISP_ICON ICON "assets\\picowisp.ico"
+PW_NOTICES_RESOURCE RCDATA "notices.html"
+1 24 "picowisp.manifest"
+
+1 VERSIONINFO
+ FILEVERSION PW_VERSION
+ PRODUCTVERSION PW_VERSION
+ FILEFLAGSMASK 0x3f
+ FILEFLAGS 0x0
+ FILEOS 0x40004
+ FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "PicoWisp"
+            VALUE "FileVersion", PW_VERSION_TEXT
+            VALUE "OriginalFilename", "PicoWisp.exe"
+            VALUE "ProductName", "PicoWisp"
+            VALUE "ProductVersion", PW_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,15 @@
+/.tools/
+/.vscode/
+/firmware/build*/
+/client/dist/
+/client/native/bin/
+/client/native/obj/
+*.uf2
+*.csv
+*.log
+config.ini
+*.user
+*.pdb
+*.obj
+*.SLDPRT
+/hardware/*.stl

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-PicoWisp 1.0.0 is distributed under the MIT License in [LICENSE](./LICENSE).
+PicoWisp 1.0.1 is distributed under the MIT License in [LICENSE](./LICENSE).
 Its release binaries include the components listed below. The full license
 texts are in [`licenses/`](./licenses) and are included in the release archive.
 

@@ -2,12 +2,41 @@
 #include <windows.h>
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 
 namespace prefs {
 inline std::wstring root, file;
-inline bool portable = false, chinese = false, failed = false;
+inline bool portable = false, failed = false;
 inline constexpr wchar_t kBlankPage[] = L"about:blank";
-inline const wchar_t* tr(const wchar_t* en, const wchar_t* zh) { return chinese ? zh : en; }
+enum UiLanguage { English, Simplified, Traditional, Automatic };
+inline UiLanguage language = English;
+inline UiLanguage resolveLanguage(int choice, LANGID system) {
+    if (choice != Automatic) return static_cast<UiLanguage>(choice);
+    if (PRIMARYLANGID(system) != LANG_CHINESE) return English;
+    switch (SUBLANGID(system)) {
+        case SUBLANG_CHINESE_TRADITIONAL:
+        case SUBLANG_CHINESE_HONGKONG:
+        case SUBLANG_CHINESE_MACAU:
+            return Traditional;
+        default:
+            return Simplified;
+    }
+}
+inline const wchar_t* tr(const wchar_t* en, const wchar_t* zh) {
+    if (language == English) return en;
+    if (language == Simplified) return zh;
+    // Only UI literals are converted. Keep their addresses stable for Win32 controls.
+    static std::unordered_map<const wchar_t*, std::wstring> translations;
+    auto [it, added] = translations.try_emplace(zh);
+    if (added) {
+        auto& text = it->second;
+        int length = static_cast<int>(wcslen(zh));
+        text.resize(length);
+        if (!LCMapStringEx(L"zh-TW", LCMAP_TRADITIONAL_CHINESE, zh, length, text.data(), length, nullptr, nullptr, 0))
+            text = zh;
+    }
+    return it->second.c_str();
+}
 inline std::wstring read(const wchar_t* key, const wchar_t* fallback = L"", const wchar_t* section = L"Application") {
     wchar_t value[2049]{};
     GetPrivateProfileStringW(section, key, fallback, value, 2049, file.c_str());
@@ -39,8 +68,8 @@ inline constexpr Option options[Count] = {
     {General,L"CloseToTray",L"Close to tray",L"关闭时驻留托盘",1},
     {General,L"Remember",L"Remember window",L"记住窗口位置和大小",1},
     {General,L"Top",L"Always on top",L"窗口置顶"},
-    {General,L"Theme",L"Theme *",L"外观 *",0,L"System|Light|Dark"},
-    {General,L"Language",L"Language *",L"语言 *",0,L"English|简体中文"},
+    {General,L"Theme",L"Theme",L"外观",0,L"System|Light|Dark"},
+    {General,L"Language",L"Language",L"语言",Automatic,L"English|简体中文|繁體中文|Auto"},
     {Connection,L"AutoUsb",L"Connect Pico at startup",L"启动时连接 Pico",1},
     {Connection,L"RetryUsb",L"Reconnect on USB insertion",L"USB 插入时重连",1},
     {Connection,L"AutoProxy",L"Start proxy on Wi-Fi",L"联网后启动代理"},
@@ -102,7 +131,7 @@ inline void init() {
         int maxIndex = o.choices ? static_cast<int>(std::count(o.choices, o.choices + wcslen(o.choices), L'|')) : 1;
         value[i] = number(o.key, o.initial, 0, maxIndex);
     }
-    chinese = value[Language] != 0;
+    language = resolveLanguage(value[Language], GetUserDefaultUILanguage());
     homepage = read(L"Homepage", kBlankPage);
     if (!validUrl(homepage)) homepage = kBlankPage;
     preferred = read(L"Preferred");

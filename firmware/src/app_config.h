@@ -2,7 +2,7 @@
 #define PICOWISP_APP_CONFIG_H
 
 #define APP_NAME                        "PicoWisp"
-#define APP_VERSION                     "1.0.0"
+#define APP_VERSION                     "1.0.1"
 
 // Static memory budget for the serial TCP bridge.
 #define PW_TCP_MAX_CONNECTIONS          128

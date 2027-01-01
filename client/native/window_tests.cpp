@@ -8,7 +8,7 @@ struct PicoSessionTest {
 
     static void open(PicoSession& session, uint8_t id, const std::string& host, uint16_t port) {
         session.tunnels_.resize(session.streams_.size());
-        session.streams_[id] = std::make_shared<PicoStream>(session.weak_from_this(), id);
+        session.streams_[id] = std::make_shared<PicoStream>(std::weak_ptr<PicoSession>{}, id);
         session.tunnels_[id] = {session.nextSerial_.fetch_add(1, std::memory_order_relaxed), host, {}, port, false};
         session.processFrame(MessageType::TcpOpened, {id, 0x64, 0x00});
     }
@@ -22,6 +22,10 @@ struct PicoSessionTest {
 
     static void close(PicoSession& session, uint8_t id) {
         session.processFrame(MessageType::TcpClosed, {id, 0});
+    }
+
+    static bool rejectsStaleWrite(PicoSession& session, PicoStream& stale) {
+        return !session.writeFrames(encodeFrame(MessageType::TcpFin), &stale) && !session.lost_;
     }
 
     static void lose(PicoSession& session) { session.handleLost(L"simulated loss"); }
@@ -56,6 +60,17 @@ int runWindowChecks(App& app) {
         if (!ok) { std::fprintf(stderr, "Failed: %s\n", name); std::exit(1); }
     };
     check(p::portable && !p::value[p::AutoUsb] && !p::value[p::RetryUsb], "isolated preferences");
+    auto chooseLanguage = [&](p::UiLanguage choice) {
+        SendMessageW(app.pref_[p::Language], CB_SETCURSEL, choice, 0);
+        SendMessageW(app.hwnd_, WM_COMMAND, MAKEWPARAM(IDC_PREF + static_cast<int>(p::Language), CBN_SELCHANGE),
+                     reinterpret_cast<LPARAM>(app.pref_[p::Language]));
+    };
+    check(p::value[p::Language] == p::Automatic &&
+          p::resolveLanguage(p::Automatic, 0x0409) == p::English &&
+          p::resolveLanguage(p::Automatic, 0x0804) == p::Simplified &&
+          p::resolveLanguage(p::Automatic, 0x0404) == p::Traditional &&
+          p::resolveLanguage(p::Automatic, 0x0c04) == p::Traditional, "automatic Windows display language");
+    chooseLanguage(p::English);
     check(p::homepage == p::kBlankPage, "built-in browser starts at about:blank");
     check(!GetDlgItem(app.hwnd_, IDC_PROXY) && !GetDlgItem(app.hwnd_, IDC_BROWSER),
           "Home has no inline proxy or browser buttons");
@@ -160,6 +175,10 @@ int runWindowChecks(App& app) {
                      reinterpret_cast<LPARAM>(app.trafficStatsLabel_));
         check(app.details_->visible() && app.details_->rows_[8] == L"↓ 5.0 MB    ↑ 3.0 MB",
               "home traffic opens Network details with cumulative totals");
+        UpdateWindow(app.details_->window());
+        check(app.details_->buffer_.bitmap != nullptr, "network details uses a back buffer");
+        app.updateDetails();
+        check(!GetUpdateRect(app.details_->window(), nullptr, FALSE), "unchanged details do not schedule a repaint");
         app.details_->close();
         app.downTotal_ = savedDown;
         app.upTotal_ = savedUp;
@@ -241,7 +260,14 @@ int runWindowChecks(App& app) {
           !app.wifiDlgConnecting_ && !app.wifiCommandBusy_ && IsWindowEnabled(app.wifiDlgSlot_) &&
           SendMessageW(app.wifiDlgSlot_, CB_GETCURSEL, 0, 0) == static_cast<LRESULT>(-1),
           "Wi-Fi connect requires a selected slot");
-    SendMessageW(app.wifiDlgSlot_, CB_SETCURSEL, 1, 0);
+    SendMessageW(app.wifiDlgSlot_, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(5, 5));
+    check(app.popup_ && GetWindow(app.popup_, GW_OWNER) == app.wifiDialog_ && app.commands_.size() == 3,
+          "Wi-Fi slot click opens the dialog's dropdown");
+    SendMessageW(app.popup_, WM_KEYDOWN, VK_HOME, 0);
+    SendMessageW(app.popup_, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(app.popup_, WM_KEYDOWN, VK_RETURN, 0);
+    check(!app.popup_ && SendMessageW(app.wifiDlgSlot_, CB_GETCURSEL, 0, 0) == 1 &&
+          controlText(app.wifiDlgStatus_).empty(), "slot selection clears the dialog validation error");
     PicoSessionTest::setOpen(*app.session_, false);
     std::wstring slotText(64, L'\0');
     auto slotLength = SendMessageW(app.wifiDlgSlot_, CB_GETLBTEXT, 1, reinterpret_cast<LPARAM>(slotText.data()));
@@ -365,6 +391,26 @@ int runWindowChecks(App& app) {
           finished[1].connection.host == "192.168.1.9", "closed history survives active list clearing");
     app.updateConnections();
     {
+        auto session = std::make_shared<PicoSession>();
+        PicoSessionTest::open(*session, 0, "old.example", 80);
+        auto old = session->activeConnections().front();
+        PicoSessionTest::close(*session, 0);
+        PicoSessionTest::open(*session, 0, "replacement.example", 443);
+        PicoSessionTest::open(*session, 1, "second.example", 443);
+        auto first = std::make_shared<ConnectionActivity>();
+        auto second = std::make_shared<ConnectionActivity>();
+        PicoSessionTest::attach(*session, 0, first);
+        PicoSessionTest::attach(*session, 1, second);
+        auto snapshot = session->activeConnections();
+        session->closeConnections({old.serial});
+        check(!first->closeRequested && !second->closeRequested, "stale menu ignores reused tunnel ID");
+        PicoStream stale(session, 0);
+        check(PicoSessionTest::rejectsStaleWrite(*session, stale), "stale serial submission leaves new session intact");
+        session->closeConnections({snapshot[1].serial});
+        check(!first->closeRequested && second->closeRequested, "close only the selected connection");
+        session->closeConnections({snapshot[0].serial, snapshot[1].serial});
+        check(first->closeRequested && second->closeRequested, "close all connections in the snapshot");
+
         auto lostSession = std::make_shared<PicoSession>();
         PicoSessionTest::open(*lostSession, 0, "lost.example", 993);
         auto lostActivity = std::make_shared<ConnectionActivity>();
@@ -497,6 +543,46 @@ int runWindowChecks(App& app) {
 
     table.show(app.hwnd_);
     check(table.visible(), "expanded connections window shown");
+    auto chooseTheme = [&](int mode) {
+        SendMessageW(app.pref_[p::Theme], CB_SETCURSEL, mode, 0);
+        SendMessageW(app.hwnd_, WM_COMMAND, MAKEWPARAM(IDC_PREF + static_cast<int>(p::Theme), CBN_SELCHANGE),
+                     reinterpret_cast<LPARAM>(app.pref_[p::Theme]));
+    };
+    auto brushColor = [](HBRUSH brush) {
+        LOGBRUSH value{};
+        GetObjectW(brush, sizeof(value), &value);
+        return value.lbColor;
+    };
+    for (int mode : {1, 2, 1}) {
+        chooseTheme(mode);
+        COLORREF surface = mode == 2 ? RGB(29, 34, 42) : RGB(255, 255, 255);
+        check(brushColor(app.whiteBrush_) == surface && brushColor(app.details_->white_) == surface &&
+              brushColor(table.surface_) == surface && ListView_GetBkColor(app.networkView_) == surface &&
+              table.visible(), "live theme updates the main window, network list and detail windows");
+    }
+    chooseTheme(0);
+    SendMessageW(app.menuButton_, BM_CLICK, 0, 0);
+    check(app.popup_ && !app.commands_.empty(), "top-right menu opens");
+    for (int i = 0; i < static_cast<int>(app.commands_.size()); ++i) {
+        const auto& item = app.commands_[i];
+        if (!item.id || !item.enabled) continue;
+        SendMessageW(app.popup_, WM_MOUSEMOVE, 0, MAKELPARAM(app.S(12), (item.top + item.bottom) / 2));
+        UpdateWindow(app.popup_);
+        check(app.hotCommand_ == i && app.menuBuffer_.bitmap, "menu hover updates the buffered highlight");
+    }
+    SendMessageW(app.popup_, WM_KEYDOWN, VK_ESCAPE, 0);
+    chooseLanguage(p::Simplified);
+    check(controlText(app.tabSettings_) == L"设置" && controlText(table.hwnd_) == L"连接详情",
+          "live Simplified Chinese controls and details");
+    chooseLanguage(p::Traditional);
+    check(controlText(app.tabSettings_) == L"設置" && controlText(table.hwnd_) == L"連接詳情" &&
+          controlText(tabClosed) == L"已關閉" && controlText(app.pref_[p::Language]) == L"繁體中文",
+          "live Traditional Chinese controls and details");
+    chooseLanguage(p::Automatic);
+    check(p::language == p::resolveLanguage(p::Automatic, GetUserDefaultUILanguage()), "return to automatic language");
+    chooseLanguage(p::English);
+    check(controlText(app.tabSettings_) == L"Settings" && controlText(table.hwnd_) == L"Connection details",
+          "return to English without recreating the connection window");
     LONG_PTR tableStyle = GetWindowLongPtrW(table.hwnd_, GWL_STYLE);
     check(GetParent(table.hwnd_) == nullptr && (tableStyle & WS_OVERLAPPEDWINDOW) == WS_OVERLAPPEDWINDOW &&
           !GetDlgItem(table.hwnd_, kDismiss), "connections uses a native unowned resizable frame");
@@ -530,16 +616,16 @@ int runWindowChecks(App& app) {
         if (!ok) std::fprintf(stderr, "%s: needs %ld px, column has %d px\n", label, extent.cx, width);
         check(ok, label);
     };
-    bool savedChinese = p::chinese;
-    for (bool chinese : {false, true}) {
-        p::chinese = chinese;
+    auto savedLanguage = p::language;
+    for (auto language : {p::English, p::Simplified, p::Traditional}) {
+        p::language = language;
         for (int i = 0; i < ConnectionsWindow::kColumnCount; ++i) {
             const auto& column = ConnectionsWindow::kColumns[i];
             fits(table.fontLabel_, std::wstring(tr(column.en, column.zh)) + L" \u25BC",
                  table.columnWidth(i), "localized header fits its column");
         }
     }
-    p::chinese = savedChinese;
+    p::language = savedLanguage;
     for (const auto& connection : table.active_) {
         for (int i = 0; i < ConnectionsWindow::kColumnCount; ++i) {
             const auto& column = ConnectionsWindow::kColumns[i];
@@ -550,8 +636,8 @@ int runWindowChecks(App& app) {
     ReleaseDC(table.hwnd_, measure);
     UpdateWindow(table.hwnd_);
     GetClientRect(table.hwnd_, &area);
-    check(table.bufferDc_ && table.bufferBitmap_ && table.bufferWidth_ == area.right &&
-          table.bufferHeight_ == area.bottom, "connections paint is buffered at the client size");
+    check(table.buffer_.dc && table.buffer_.bitmap && table.buffer_.width == area.right &&
+          table.buffer_.height == area.bottom, "connections paint is buffered at the client size");
     auto headerIndex = [](Sort column) {
         for (int i = 0; i < ConnectionsWindow::kColumnCount; ++i) {
             if (ConnectionsWindow::kColumns[i].key == column) return i;
@@ -599,6 +685,23 @@ int runWindowChecks(App& app) {
     auto cellY = [&](int row) {
         return table.S(ConnectionsWindow::kRowTop + row * ConnectionsWindow::kRowHeight + 12);
     };
+    struct MenuProbe { ConnectionsWindow& view; uint64_t serial; } probe{table, 0};
+    auto inspectMenu = +[](HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) -> LRESULT {
+        if (msg == WM_INITMENUPOPUP) {
+            auto& state = *reinterpret_cast<MenuProbe*>(data);
+            state.serial = state.view.menuSerial_;
+            PostMessageW(window, WM_CANCELMODE, 0, 0);
+        }
+        return DefSubclassProc(window, msg, wp, lp);
+    };
+    SetWindowSubclass(table.hwnd_, inspectMenu, 1, reinterpret_cast<DWORD_PTR>(&probe));
+    POINT menuPoint{table.columnLeft(0) + 2, cellY(1)};
+    ClientToScreen(table.hwnd_, &menuPoint);
+    SendMessageW(table.hwnd_, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(table.hwnd_),
+                 MAKELPARAM(menuPoint.x, menuPoint.y));
+    RemoveWindowSubclass(table.hwnd_, inspectMenu, 1);
+    check(probe.serial == table.rows()[1].serial, "context menu marks the clicked connection");
+    check(!table.menuSerial_, "dismissing the menu clears the connection highlight");
     auto joined = [&](int row, int firstColumn, int lastColumn) {
         std::wstring text;
         for (int column = firstColumn; column <= lastColumn; ++column) {
@@ -686,8 +789,21 @@ int runWindowChecks(App& app) {
     clickCell(2, 1);
     check(revealed.empty() && !table.selectionValid_, "clicking another cell clears the text selection");
     clickCell(3, 1);
-    check(revealed == L"C:\\Program Files\\firefox.exe" && !table.selectionValid_,
+    uint64_t activeSelection = table.rows()[1].serial;
+    check(revealed == L"C:\\Program Files\\firefox.exe" && !table.selectionValid_ &&
+              table.selectedSerial_ == activeSelection,
           "a plain click still opens the process and clears its selection");
+    clickHeader(Sort::Protocol);
+    check(table.selectedSerial_ == activeSelection && table.rowIndexFor(activeSelection) >= 0,
+          "left-click selection follows its connection when sorting");
+    SendMessageW(tabClosed, BM_CLICK, 0, 0);
+    clickCell(0, 1);
+    uint64_t closedSelection = table.rows()[1].serial;
+    check(table.selectedSerial_ == closedSelection, "closed connections can be selected with a left click");
+    clickHeader(Sort::Host);
+    check(table.selectedSerial_ == closedSelection && table.rowIndexFor(closedSelection) >= 0,
+          "closed selection follows its connection when sorting");
+    SendMessageW(tabActive, BM_CLICK, 0, 0);
     table.copyText = nullptr;
     table.revealProcess = nullptr;
 
@@ -759,7 +875,7 @@ int runWindowChecks(App& app) {
     check(table.first_ == static_cast<int>(table.active_.size()) - page, "End key scrolls to the last page");
     UpdateWindow(table.hwnd_);
     GetClientRect(table.hwnd_, &area);
-    check(table.bufferWidth_ == area.right && table.bufferHeight_ == area.bottom,
+    check(table.buffer_.width == area.right && table.buffer_.height == area.bottom,
           "resizing recreates the offscreen buffer at the new client size");
     SetWindowPos(table.hwnd_, nullptr, 0, 0, table.S(700), table.S(430),
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -831,8 +947,29 @@ int runWindowChecks(App& app) {
     app.connectClicked();
     check(app.manualOff_ && !retryDue(), "manual disconnect suppresses retry");
 
+    app.groupIndex_ = p::Browser;
+    app.setPage(Page::Settings);
+    for (int width : {510, 800}) {
+        SetWindowPos(app.hwnd_, nullptr, 0, 0, app.S(width + 16), app.S(600), SWP_NOMOVE | SWP_NOZORDER);
+        app.layout();
+        RECT bounds{}, previous{};
+        GetClientRect(app.hwnd_, &bounds);
+        for (HWND button : {app.clearHistory_, app.clearCache_, app.action_}) {
+            RECT rect{};
+            GetWindowRect(button, &rect);
+            MapWindowPoints(nullptr, app.hwnd_, reinterpret_cast<POINT*>(&rect), 2);
+            check((GetWindowLongW(button, GWL_STYLE) & WS_VISIBLE) && rect.left >= previous.right &&
+                  rect.right <= bounds.right && rect.bottom <= bounds.bottom && rect.right > rect.left,
+                  "browser cleanup buttons fit on one row");
+            previous = rect;
+        }
+    }
+    check(controlText(app.clearHistory_) == L"Clear history" && controlText(app.clearCache_) == L"Clear cache" &&
+          controlText(app.action_) == L"Clear all data", "browser cleanup actions");
     app.groupIndex_ = p::Device;
     app.setPage(Page::Settings);
+    check(!(GetWindowLongW(app.clearHistory_, GWL_STYLE) & WS_VISIBLE) &&
+          !(GetWindowLongW(app.clearCache_, GWL_STYLE) & WS_VISIBLE), "cleanup buttons only on Browser");
     check(controlText(app.settingLabels_[UsbVid]) == L"USB VID (hex)" &&
           controlText(app.settingLabels_[UsbPid]) == L"USB PID (hex)" &&
           controlText(app.settingLabels_[Manufacturer]) == L"Manufacturer", "Pico USB fields");
@@ -892,13 +1029,13 @@ int runWindowChecks(App& app) {
           top(app.settingLabels_[UsbVid]) < top(app.inputs_[Manufacturer]) &&
           top(app.inputs_[Manufacturer]) < top(app.inputs_[Profile]) &&
           top(app.inputs_[Profile]) < top(app.inputs_[Tunnels]), "Pico field rows");
-    const bool chinese = p::chinese;
-    p::chinese = true;
+    const auto language = p::language;
+    p::language = p::Simplified;
     app.layout();
     RECT label{};
     GetWindowRect(app.settingLabels_[UsbVid], &label);
     check(label.right - label.left == app.S(132), "Chinese label width");
-    p::chinese = chinese;
+    p::language = language;
     checkLayout(app.S(800), app.S(600), "Pico settings wide layout");
     check(top(app.settingLabels_[Manufacturer]) < top(app.inputs_[Manufacturer]) &&
           top(app.inputs_[Manufacturer]) < top(app.inputs_[Profile]), "Pico wide field rows");

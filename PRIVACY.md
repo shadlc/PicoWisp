@@ -1,7 +1,7 @@
 # Privacy Notice
 
-This notice covers PicoWisp 1.0.0: the Windows client (`PicoWisp.exe`) and the
-Pico 2 W firmware (`PicoWisp-1.0.0.uf2`).
+This notice covers PicoWisp 1.0.1: the Windows client (`PicoWisp.exe`) and the
+Pico 2 W firmware (`PicoWisp-1.0.1.uf2`).
 
 ## Collection
 
@@ -40,6 +40,14 @@ launch; otherwise it is under `%LOCALAPPDATA%\PicoWisp`.
 - **Pico settings backup.** **Back up** writes an unencrypted `PicoSettings.pws`
   on request. It contains device settings such as USB identity, IP and DNS, but
   no Wi-Fi names or passwords.
+- **Address completion.** In a regular browser session, `AddressHistory.txt`
+  stores up to 100 distinct recently loaded HTTP and HTTPS addresses in plain
+  text across restarts. Paths can contain sensitive information. Query strings
+  and fragments are omitted, and addresses with embedded credentials are skipped.
+  Completion uses local data only. **Settings > Browser > Clear history**
+  and **Clear all data** remove this file when the regular profile is open.
+  **Clear cache** leaves address history and cookies intact. InPrivate and clear-on-close
+  sessions neither read nor update the regular completion history.
 - **WebView2 data.** The built-in browser profile is `WebView2`; it can contain
   cookies, cache, history and other site data. InPrivate and clear-on-close use
   temporary or separate sessions and do not erase the ordinary profile. The

@@ -15,6 +15,7 @@
 #include "preferences.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <ctime>
 #include <cstdint>
@@ -95,7 +96,7 @@ enum ControlId : int {
     IDC_PICO_LABEL = 130,
     IDC_PICO_FIELD = 150,
     IDC_BACKUP = 290, IDC_RESTORE,
-    IDC_GROUP = 300, IDC_ACTION, IDC_RESET, IDC_PREF = 310,
+    IDC_GROUP = 300, IDC_ACTION, IDC_RESET, IDC_CLEAR_HISTORY, IDC_CLEAR_CACHE, IDC_PREF = 310,
 
     IDC_WIFI_DLG_SSID_LABEL = 201,
     IDC_WIFI_DLG_SSID,
@@ -535,6 +536,50 @@ POINT popupPosition(HWND owner, int width, int height) {
 
 class App;
 
+struct PaintBuffer {
+    PaintBuffer() = default;
+    PaintBuffer(const PaintBuffer&) = delete;
+    PaintBuffer& operator=(const PaintBuffer&) = delete;
+    ~PaintBuffer() { release(); }
+
+    void release() {
+        if (!dc) return;
+        if (bitmap) {
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+        }
+        DeleteDC(dc);
+        dc = nullptr;
+        bitmap = nullptr;
+        previous = nullptr;
+        width = height = 0;
+    }
+
+    bool ensure(HDC reference, int w, int h) {
+        if (w <= 0 || h <= 0) return false;
+        if (dc && bitmap && w == width && h == height) return true;
+        release();
+        dc = CreateCompatibleDC(reference);
+        if (!dc) return false;
+        bitmap = CreateCompatibleBitmap(reference, w, h);
+        if (!bitmap) {
+            DeleteDC(dc);
+            dc = nullptr;
+            return false;
+        }
+        previous = SelectObject(dc, bitmap);
+        width = w;
+        height = h;
+        return true;
+    }
+
+    HDC dc = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    int width = 0;
+    int height = 0;
+};
+
 class InfoWindow {
     friend int runWindowChecks(App&);
 
@@ -542,8 +587,7 @@ public:
     enum : int { kReportLink = 501, kGitHubLink = 502, kNoticesLink = 503 };
 
     explicit InfoWindow(HINSTANCE instance, bool network = false) : instance_(instance), network_(network) {
-        white_ = CreateSolidBrush(theme::kSurface);
-        divider_ = CreateSolidBrush(theme::kDivider);
+        refreshTheme();
     }
 
     void scale(int dpi) {
@@ -581,34 +625,63 @@ public:
 
     HWND window() const { return hwnd_; }
 
+    void refreshLanguage() {
+        if (!hwnd_) return;
+        SetWindowTextW(hwnd_, network_ ? tr(L"Network details", L"网络详情") : tr(L"About", L"关于"));
+        if (link_ && network_)
+            SetWindowTextW(link_, tr(L"<a>Copy performance report</a>", L"<a>复制性能报告</a>"));
+        if (notices_) {
+            SetWindowTextW(notices_, tr(L"<a>Licenses &amp; notices</a>", L"<a>许可与声明</a>"));
+            layoutAboutLinks();
+        }
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void refreshTheme() {
+        theme::replaceBrush(white_, theme::kSurface);
+        theme::replaceBrush(divider_, theme::kDivider);
+        if (!hwnd_) return;
+        SetWindowTheme(hwnd_, theme::dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        theme::titleBar(hwnd_);
+        for (HWND control : {link_, notices_}) {
+            if (!control) continue;
+            SetWindowTheme(control, theme::dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+            styleLink(control);
+        }
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
     void update(const std::shared_ptr<PicoSession>& session, std::wstring endpoint, bool running, bool browsing,
                 const ProxyServer::Stats& stats, uint64_t downTotal, uint64_t upTotal) {
+        decltype(rows_) next;
         source = session;
         auto status = session ? session->status() : std::nullopt;
         auto info = session ? session->deviceInfo() : DeviceInfo{};
         bool online = status && status->isConnected();
-        rows_[0] = online ? displaySsid(status->ssid) : tr(L"Not connected", L"未连接");
-        rows_[1] = online && !status->ip.empty() ? utf8ToWide(status->ip) : L"—";
-        rows_[2] = online && status->rssi ? std::to_wstring(status->rssi) + L" dBm" : L"—";
-        rows_[3] = running ? tr(L"Running", L"运行中") : tr(L"Stopped", L"已停止");
-        rows_[4] = std::move(endpoint);
-        rows_[5] = browsing ? tr(L"Via Pico", L"通过 Pico") : tr(L"Closed", L"未打开");
-        rows_[6] = std::to_wstring(stats.activeClients);
-        rows_[7] = L"↓ " + formatBytes(stats.bytesDown) + L"    ↑ " + formatBytes(stats.bytesUp);
-        rows_[8] = L"↓ " + formatBytes(downTotal) + L"    ↑ " + formatBytes(upTotal);
-        rows_[9] = info.version.empty() ? L"—" : utf8ToWide(info.version);
+        next[0] = online ? displaySsid(status->ssid) : tr(L"Not connected", L"未连接");
+        next[1] = online && !status->ip.empty() ? utf8ToWide(status->ip) : L"—";
+        next[2] = online && status->rssi ? std::to_wstring(status->rssi) + L" dBm" : L"—";
+        next[3] = running ? tr(L"Running", L"运行中") : tr(L"Stopped", L"已停止");
+        next[4] = std::move(endpoint);
+        next[5] = browsing ? tr(L"Via Pico", L"通过 Pico") : tr(L"Closed", L"未打开");
+        next[6] = std::to_wstring(stats.activeClients);
+        next[7] = L"↓ " + formatBytes(stats.bytesDown) + L"    ↑ " + formatBytes(stats.bytesUp);
+        next[8] = L"↓ " + formatBytes(downTotal) + L"    ↑ " + formatBytes(upTotal);
+        next[9] = info.version.empty() ? L"—" : utf8ToWide(info.version);
         wchar_t elapsed[32]{};
         swprintf_s(elapsed, L"%u:%02u:%02u", info.uptime / 3600, info.uptime / 60 % 60, info.uptime % 60);
-        rows_[10] = info.version.empty() ? L"—" : elapsed;
-        rows_[11] = info.ringBytes ? formatBytes(info.ringBytes) : L"—";
-        rows_[12] = info.peaks.sampled && info.ringCount && info.peaks.rings <= info.ringCount
+        next[10] = info.version.empty() ? L"—" : elapsed;
+        next[11] = info.ringBytes ? formatBytes(info.ringBytes) : L"—";
+        next[12] = info.peaks.sampled && info.ringCount && info.peaks.rings <= info.ringCount
             ? std::to_wstring(info.peaks.rings) + L" / " + std::to_wstring(info.ringCount) : L"—";
-        rows_[13] = info.peaks.sampled ? formatBytes(info.peaks.queueBytes) : L"—";
+        next[13] = info.peaks.sampled ? formatBytes(info.peaks.queueBytes) : L"—";
         const auto& h = info.health;
-        rows_[14] = h.capacity ? formatBytes(h.capacity - h.used) + L" / " + formatBytes(h.capacity) : L"—";
-        rows_[15] = h.capacity ? formatBytes(h.capacity - h.peak) : L"—";
-        rows_[16] = h.capacity ? std::to_wstring(h.failures) : L"—";
-        rows_[17] = !h.capacity ? L"—" : h.watchdog ? tr(L"Yes", L"是") : tr(L"No", L"否");
+        next[14] = h.capacity ? formatBytes(h.capacity - h.used) + L" / " + formatBytes(h.capacity) : L"—";
+        next[15] = h.capacity ? formatBytes(h.capacity - h.peak) : L"—";
+        next[16] = h.capacity ? std::to_wstring(h.failures) : L"—";
+        next[17] = !h.capacity ? L"—" : h.watchdog ? tr(L"Yes", L"是") : tr(L"No", L"否");
+        if (next == rows_) return;
+        rows_ = std::move(next);
         if (visible()) InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -707,6 +780,7 @@ private:
 
     LRESULT handle(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         switch (message) {
+            case WM_ERASEBKGND: return 1;
             case WM_DPICHANGED: {
                 scale(HIWORD(wParam));
                 const auto& r = *reinterpret_cast<RECT*>(lParam);
@@ -774,9 +848,11 @@ private:
 
     void paint(HWND hwnd) {
         PAINTSTRUCT ps{};
-        HDC dc = BeginPaint(hwnd, &ps);
+        HDC target = BeginPaint(hwnd, &ps);
         RECT client{};
         GetClientRect(hwnd, &client);
+        bool buffered = buffer_.ensure(target, client.right, client.bottom);
+        HDC dc = buffered ? buffer_.dc : target;
         FillRect(dc, &client, white_);
         int saved = SaveDC(dc);
         if (network_) {
@@ -787,7 +863,7 @@ private:
                                       tr(L"Peak RX rings", L"接收环峰值"), tr(L"Peak USB queue", L"USB 队列峰值"),
                                       tr(L"lwIP free / total", L"网络堆剩余 / 总量"), tr(L"Min. free heap", L"历史最低剩余"),
                                       tr(L"Alloc failures", L"分配失败次数"), tr(L"Watchdog reset", L"本次看门狗重启")};
-            static_assert(std::size(names) == sizeof(rows_) / sizeof(rows_[0]));
+            static_assert(std::size(names) == std::tuple_size_v<decltype(rows_)>);
             SetBkMode(dc, TRANSPARENT);
             SelectObject(dc, fontBody_);
             for (int i = 0; i < static_cast<int>(std::size(rows_)); ++i) {
@@ -801,32 +877,31 @@ private:
                 SetTextColor(dc, theme::kText);
                 DrawTextW(dc,rows_[i].c_str(),-1,&value,DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
-            RestoreDC(dc, saved);
-            EndPaint(hwnd, &ps);
-            return;
+        } else {
+            if (icon_) DrawIconEx(dc, S(16), S(17), icon_, S(46), S(46), 0, nullptr, DI_NORMAL);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, theme::kText);
+            auto oldFont = SelectObject(dc, fontTitle_);
+            constexpr UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+            RECT title{S(74), S(14), S(226), S(41)};
+            DrawTextW(dc, L"PicoWisp", -1, &title, flags);
+            RECT badge{S(254), S(18), S(318), S(38)};
+            theme::roundedBox(dc, badge, S(16), theme::kSecondaryHover, theme::kSecondaryHover);
+            SelectObject(dc, fontSmall_);
+            SetTextColor(dc, theme::kAccent);
+            std::wstring version = L"v" + std::wstring(kAppVersion);
+            DrawTextW(dc, version.c_str(), -1, &badge, flags | DT_CENTER);
+            SelectObject(dc, fontBody_);
+            SetTextColor(dc, theme::kTextSecondary);
+            RECT subtitle{S(74), S(41), S(318), S(61)};
+            DrawTextW(dc, tr(L"Wi-Fi proxy over USB for Pico 2 W", L"Pico 2 W 的 USB 无线代理"), -1, &subtitle, flags);
+            SelectObject(dc, fontSmall_);
+            RECT license{S(74), S(62), S(318), S(82)};
+            DrawTextW(dc, L"MIT License   ·   © 2026 shadlc", -1, &license, flags);
+            SelectObject(dc, oldFont);
         }
-        if (icon_) DrawIconEx(dc, S(16), S(17), icon_, S(46), S(46), 0, nullptr, DI_NORMAL);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, theme::kText);
-        auto oldFont = SelectObject(dc, fontTitle_);
-        constexpr UINT flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-        RECT title{S(74), S(14), S(226), S(41)};
-        DrawTextW(dc, L"PicoWisp", -1, &title, flags);
-        RECT badge{S(254), S(18), S(318), S(38)};
-        theme::roundedBox(dc, badge, S(16), theme::kSecondaryHover, theme::kSecondaryHover);
-        SelectObject(dc, fontSmall_);
-        SetTextColor(dc, theme::kAccent);
-        std::wstring version = L"v" + std::wstring(kAppVersion);
-        DrawTextW(dc, version.c_str(), -1, &badge, flags | DT_CENTER);
-        SelectObject(dc, fontBody_);
-        SetTextColor(dc, theme::kTextSecondary);
-        RECT subtitle{S(74), S(41), S(318), S(61)};
-        DrawTextW(dc, tr(L"Wi-Fi proxy over USB for Pico 2 W", L"Pico 2 W 的 USB 无线代理"), -1, &subtitle, flags);
-        SelectObject(dc, fontSmall_);
-        RECT license{S(74), S(62), S(318), S(82)};
-        DrawTextW(dc, L"MIT License   ·   © 2026 shadlc", -1, &license, flags);
-        SelectObject(dc, oldFont);
         RestoreDC(dc, saved);
+        if (buffered) BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
         EndPaint(hwnd, &ps);
     }
 
@@ -849,7 +924,8 @@ private:
     HWND link_ = nullptr;
     HWND notices_ = nullptr;
     bool network_ = false;
-    std::wstring rows_[18];
+    PaintBuffer buffer_;
+    std::array<std::wstring, 18> rows_;
     HFONT fontTitle_ = nullptr;
     HFONT fontBody_ = nullptr;
     HFONT fontSmall_ = nullptr;
@@ -865,15 +941,11 @@ public:
     enum : int { kTabActive = 391, kTabClosed = 392 };
 
     explicit ConnectionsWindow(HINSTANCE instance) : instance_(instance) {
-        surface_ = CreateSolidBrush(theme::kSurface);
-        divider_ = CreateSolidBrush(theme::kDivider);
-        accent_ = CreateSolidBrush(theme::kAccent);
-        selection_ = CreateSolidBrush(theme::kSelection);
+        refreshTheme();
     }
 
     ~ConnectionsWindow() {
         if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
-        releaseBuffer();
         for (HFONT font : {fontBody_, fontLabel_, fontLink_}) {
             if (font) DeleteObject(font);
         }
@@ -928,6 +1000,13 @@ public:
         }
         if (!changed) return;
         sortRows();
+        if (selectedSerial_ &&
+            std::none_of(active_.begin(), active_.end(), [this](const ActiveConnection& row) {
+                return row.serial == selectedSerial_;
+            }) &&
+            std::none_of(closed_.begin(), closed_.end(), [this](const ActiveConnection& row) {
+                return row.serial == selectedSerial_;
+            })) selectedSerial_ = 0;
         if (selectionValid_ &&
             (rowIndexFor(selectionAnchor_.serial) < 0 || rowIndexFor(selectionFocus_.serial) < 0))
             clearSelection();
@@ -948,6 +1027,30 @@ public:
         if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
     }
 
+    void refreshLanguage() {
+        if (!hwnd_) return;
+        SetWindowTextW(hwnd_, tr(L"Connection details", L"连接详情"));
+        SetWindowTextW(GetDlgItem(hwnd_, kTabActive), tr(L"Active", L"活动"));
+        SetWindowTextW(GetDlgItem(hwnd_, kTabClosed), tr(L"Closed", L"已关闭"));
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void refreshTheme() {
+        theme::replaceBrush(surface_, theme::kSurface);
+        theme::replaceBrush(divider_, theme::kDivider);
+        theme::replaceBrush(accent_, theme::kAccent);
+        theme::replaceBrush(selection_, theme::kSelection);
+        if (!hwnd_) return;
+        SetWindowTheme(hwnd_, theme::dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        theme::titleBar(hwnd_);
+        for (int id : {kTabActive, kTabClosed}) {
+            HWND tab = GetDlgItem(hwnd_, id);
+            if (tab) SetWindowTheme(tab, theme::dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        }
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    }
+
+    std::function<void(std::vector<uint64_t>)> closeConnections;
     std::function<void(const std::wstring&)> revealProcess;
     std::function<void(const std::wstring&)> copyText;
 
@@ -1309,6 +1412,8 @@ private:
         }
         first_ = 0;
         sortRows();
+        int selectedRow = rowIndexFor(selectedSerial_);
+        if (selectedRow >= 0) first_ = std::max(0, selectedRow - visibleRows() + 1);
         scrollTo(hwnd_, first_);
         if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -1444,6 +1549,31 @@ private:
                     return TRUE;
                 }
                 break;
+            case WM_CONTEXTMENU: {
+                if (tab_ != Tab::Active || active_.empty() || !closeConnections) return 0;
+                POINT point{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+                POINT local = point;
+                ScreenToClient(hwnd, &local);
+                int row = cellAt(local.x, local.y).row;
+                if (row < 0) return 0;
+                uint64_t target = active_[row].serial;
+                std::vector<uint64_t> serials;
+                for (const auto& item : active_) serials.push_back(item.serial);
+                HMENU menu = CreatePopupMenu();
+                if (!menu) return 0;
+                AppendMenuW(menu, MF_STRING, 1, tr(L"Close connection", L"关闭此连接"));
+                AppendMenuW(menu, MF_STRING, 2, tr(L"Close all connections", L"关闭全部连接"));
+                menuSerial_ = target;
+                RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+                int command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                             point.x, point.y, 0, hwnd, nullptr);
+                menuSerial_ = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                DestroyMenu(menu);
+                if (command == 1) closeConnections({target});
+                if (command == 2) closeConnections(std::move(serials));
+                return 0;
+            }
             case WM_LBUTTONDOWN: {
                 int x = static_cast<short>(LOWORD(lParam));
                 int y = static_cast<short>(HIWORD(lParam));
@@ -1456,6 +1586,7 @@ private:
                 if (hit.row >= 0) {
                     const ActiveConnection& connection = rows()[static_cast<size_t>(hit.row)];
                     clearSelection();
+                    selectedSerial_ = connection.serial;
                     pressCell_ = true;
                     pressDragged_ = false;
                     pressPosition_ = TextPosition{connection.serial, hit.column,
@@ -1464,8 +1595,9 @@ private:
                     pressY_ = y;
                     SetCapture(hwnd);
                     InvalidateRect(hwnd, nullptr, FALSE);
-                } else if (selectionValid_) {
+                } else {
                     clearSelection();
+                    selectedSerial_ = 0;
                     InvalidateRect(hwnd, nullptr, FALSE);
                 }
                 return 0;
@@ -1477,6 +1609,7 @@ private:
                 if (!pressDragged_ && (wParam & MK_LBUTTON) &&
                     (std::abs(x - pressX_) >= S(4) || std::abs(y - pressY_) >= S(4))) {
                     pressDragged_ = true;
+                    selectedSerial_ = 0;
                     selectionValid_ = true;
                     selectionAnchor_ = selectionFocus_ = pressPosition_;
                 }
@@ -1623,44 +1756,13 @@ private:
         }
     }
 
-    void releaseBuffer() {
-        if (!bufferDc_) return;
-        if (bufferBitmap_) {
-            SelectObject(bufferDc_, bufferPrevious_);
-            DeleteObject(bufferBitmap_);
-        }
-        DeleteDC(bufferDc_);
-        bufferDc_ = nullptr;
-        bufferBitmap_ = nullptr;
-        bufferPrevious_ = nullptr;
-        bufferWidth_ = bufferHeight_ = 0;
-    }
-
-    bool ensureBuffer(HDC reference, int width, int height) {
-        if (width <= 0 || height <= 0) return false;
-        if (bufferDc_ && bufferBitmap_ && width == bufferWidth_ && height == bufferHeight_) return true;
-        releaseBuffer();
-        bufferDc_ = CreateCompatibleDC(reference);
-        if (!bufferDc_) return false;
-        bufferBitmap_ = CreateCompatibleBitmap(reference, width, height);
-        if (!bufferBitmap_) {
-            DeleteDC(bufferDc_);
-            bufferDc_ = nullptr;
-            return false;
-        }
-        bufferPrevious_ = SelectObject(bufferDc_, bufferBitmap_);
-        bufferWidth_ = width;
-        bufferHeight_ = height;
-        return true;
-    }
-
     void paint(HWND hwnd) {
         PAINTSTRUCT ps{};
         HDC target = BeginPaint(hwnd, &ps);
         RECT client{};
         GetClientRect(hwnd, &client);
-        bool buffered = ensureBuffer(target, client.right, client.bottom);
-        HDC dc = buffered ? bufferDc_ : target;
+        bool buffered = buffer_.ensure(target, client.right, client.bottom);
+        HDC dc = buffered ? buffer_.dc : target;
         FillRect(dc, &client, surface_);
         SetBkMode(dc, TRANSPARENT);
         SelectObject(dc, fontLabel_);
@@ -1688,6 +1790,10 @@ private:
             for (int row = 0; row < page && first_ + row < static_cast<int>(current.size()); ++row) {
                 const auto& connection = current[static_cast<size_t>(first_ + row)];
                 int y = S(kRowTop + row * kRowHeight);
+                if (connection.serial == (menuSerial_ ? menuSerial_ : selectedSerial_)) {
+                    RECT highlight{rule.left, y, rule.right, S(kRowTop + (row + 1) * kRowHeight)};
+                    FillRect(dc, &highlight, selection_);
+                }
                 for (int i = 0; i < kColumnCount; ++i) {
                     const Column& column = kColumns[i];
                     RECT cell{columnLeft(i), y, columnLeft(i) + columnWidth(i), y + S(24)};
@@ -1756,7 +1862,9 @@ private:
     HBRUSH divider_ = nullptr;
     HBRUSH accent_ = nullptr;
     HBRUSH selection_ = nullptr;
+    uint64_t menuSerial_ = 0;
     bool selectionValid_ = false;
+    uint64_t selectedSerial_ = 0;
     TextPosition selectionAnchor_;
     TextPosition selectionFocus_;
     bool pressCell_ = false;
@@ -1764,11 +1872,7 @@ private:
     TextPosition pressPosition_;
     int pressX_ = 0;
     int pressY_ = 0;
-    HDC bufferDc_ = nullptr;
-    HBITMAP bufferBitmap_ = nullptr;
-    HGDIOBJ bufferPrevious_ = nullptr;
-    int bufferWidth_ = 0;
-    int bufferHeight_ = 0;
+    PaintBuffer buffer_;
 };
 
 class App {
@@ -1786,9 +1890,13 @@ private:
     LRESULT handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
     void createResources();
+    void updateBrushes();
+    void refreshTheme();
     void scaleFonts(int dpi);
     void releaseResources();
     void createControls();
+    void localizeControls();
+    void refreshLanguage();
     void layout();
     void updatePageVisibility();
     void setPage(Page page);
@@ -1807,7 +1915,7 @@ private:
     void drawTraffic(HDC dc);
     void populatePicoSettings(const PicoSettings* imported = nullptr);
     void transferSettings(bool restore);
-    void refreshProfiles();
+    void refreshProfiles(bool force = false);
     std::vector<std::string> profiles_;
     HWND backup_ = nullptr, restore_ = nullptr;
     void appendLog(const std::wstring& message);
@@ -1858,6 +1966,7 @@ private:
     struct MenuRow { UINT id; std::wstring label; bool enabled; int top, bottom; };
     std::vector<MenuRow> commands_;
     HWND popup_ = nullptr;
+    PaintBuffer menuBuffer_;
     HWND dropOwner_ = nullptr;
     int hotCommand_ = -1, firstRow_ = 0, pageRows_ = 0, selectedRow_ = -1;
     bool menuPressed_ = false;
@@ -1908,6 +2017,7 @@ private:
     HWND proxyPortEdit_ = nullptr;
     HWND proxyInfoLabel_ = nullptr;
     HWND group_ = nullptr, action_ = nullptr, reset_ = nullptr, note_ = nullptr;
+    HWND clearHistory_ = nullptr, clearCache_ = nullptr;
     HWND pref_[p::Count]{}, prefLabel_[p::Count]{};
     int groupIndex_ = p::General;
     bool manualOff_ = false, proxyOff_ = false, resumeProxy_ = false, attempted_ = false, usbLost_ = false;
@@ -2053,17 +2163,48 @@ void App::scaleFonts(int dpi) {
     for (HFONT font : old) DeleteObject(font);
 }
 
+void App::updateBrushes() {
+    theme::replaceBrush(whiteBrush_, theme::kSurface);
+    theme::replaceBrush(accentBrush_, theme::kAccent);
+    theme::replaceBrush(dividerBrush_, theme::kDivider);
+    theme::replaceBrush(borderBrush_, theme::kBorder);
+    theme::replaceBrush(fieldBorderBrush_, theme::kInputBorder);
+    theme::replaceBrush(inputDisabledBrush_, theme::kInputDisabled);
+    theme::replaceBrush(logBrush_, theme::kLogBackground);
+    theme::replaceBrush(accentDisabledBrush_, theme::kAccentDisabled);
+}
+
+void App::refreshTheme() {
+    bool wasDark = theme::dark;
+    bool error = picoMessageColor_ == theme::kError;
+    bool success = picoMessageColor_ == theme::kSuccess;
+    theme::apply(p::value[p::Theme]);
+    if (wasDark == theme::dark) return;
+    updateBrushes();
+    picoMessageColor_ = error ? theme::kError : success ? theme::kSuccess : theme::kTextSecondary;
+    for (HWND window : {hwnd_, wifiDialog_}) {
+        if (!window) continue;
+        theme::titleBar(window);
+        for (HWND child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT))
+            SetWindowTheme(child, theme::dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+    }
+    ListView_SetBkColor(networkView_, theme::kSurface);
+    ListView_SetTextBkColor(networkView_, theme::kSurface);
+    ListView_SetTextColor(networkView_, theme::kText);
+    updateUiState();
+    about_->refreshTheme();
+    details_->refreshTheme();
+    connections_->refreshTheme();
+    browser_->refreshTheme();
+    documents_->refreshTheme();
+    for (HWND window : {hwnd_, wifiDialog_, popup_})
+        if (window) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
 void App::createResources() {
     scaleFonts(GetDpiForSystem());
     taskbarCreatedMessage_ = RegisterWindowMessageW(L"TaskbarCreated");
-    whiteBrush_ = CreateSolidBrush(theme::kSurface);
-    accentBrush_ = CreateSolidBrush(theme::kAccent);
-    dividerBrush_ = CreateSolidBrush(theme::kDivider);
-    borderBrush_ = CreateSolidBrush(theme::kBorder);
-    fieldBorderBrush_ = CreateSolidBrush(theme::kInputBorder);
-    inputDisabledBrush_ = CreateSolidBrush(theme::kInputDisabled);
-    logBrush_ = CreateSolidBrush(theme::kLogBackground);
-    accentDisabledBrush_ = CreateSolidBrush(theme::kAccentDisabled);
+    updateBrushes();
 
     auto loadIcon = [this](int width, int height) {
         return static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(IDI_PICOWISP_ICON), IMAGE_ICON,
@@ -2104,7 +2245,6 @@ bool App::create(int showCommand) {
     wc.hIcon = iconWindow_ ? iconWindow_ : LoadIconW(nullptr, IDI_APPLICATION);
     wc.hIconSm = iconSmall_ ? iconSmall_ : wc.hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = whiteBrush_;
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc)) return false;
 
@@ -2133,6 +2273,11 @@ bool App::create(int showCommand) {
     about_ = std::make_unique<InfoWindow>(instance_);
     details_ = std::make_unique<InfoWindow>(instance_, true);
     connections_ = std::make_unique<ConnectionsWindow>(instance_);
+    connections_->closeConnections = [this](std::vector<uint64_t> serials) {
+        if (session_) launchWorker([session = session_, ids = std::move(serials)] {
+            session->closeConnections(ids);
+        });
+    };
     documents_ = std::make_unique<DocumentWindow>(instance_);
     about_->openGitHub = [this] {
         ShellExecuteW(about_->window(), L"open", kProjectURL, nullptr, nullptr, SW_SHOWNORMAL);
@@ -2215,21 +2360,21 @@ void App::createControls() {
         return make(0, L"STATIC", text, SS_LEFT | SS_NOPREFIX | SS_CENTERIMAGE | extra, id, font);
     };
 
-    tabHome_ = button(tr(L"Home", L"首页"), 0, IDC_TAB_HOME, fontBody_);
-    tabSettings_ = button(tr(L"Settings", L"设置"), 0, IDC_TAB_SETTINGS, fontBody_);
+    tabHome_ = button(L"", 0, IDC_TAB_HOME, fontBody_);
+    tabSettings_ = button(L"", 0, IDC_TAB_SETTINGS, fontBody_);
 
 
     serialLabel_ = label(L"USB", IDC_SERIAL_LABEL, fontHeading_);
     portCombo_ = make(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, IDC_PORT_COMBO, fontBody_);
-    refreshButton_ = button(tr(L"Refresh", L"刷新"), 0, IDC_REFRESH, fontBody_);
+    refreshButton_ = button(L"", 0, IDC_REFRESH, fontBody_);
     connectButton_ = button(tr(L"Connect", L"连接"), 0, IDC_CONNECT, fontBody_);
-    menuButton_ = button(tr(L"Menu", L"菜单"), 0, IDC_MENU, fontSmall_);
+    menuButton_ = button(L"", 0, IDC_MENU, fontSmall_);
     connectionLabel_ = label(tr(L"Not connected", L"未连接"), IDC_CONNECTION_STATUS, fontSmall_, SS_RIGHT | SS_ENDELLIPSIS);
 
     wifiHeading_ = label(L"Wi-Fi", IDC_WIFI_HEADING, fontHeading_);
     wifiStatusLabel_ = label(tr(L"Not connected", L"未连接"), IDC_WIFI_STATUS, fontBody_, SS_ENDELLIPSIS);
     scanButton_ = button(tr(L"Scan", L"扫描"), 0, IDC_SCAN, fontBody_);
-    wifiDisconnectButton_ = button(tr(L"Disconnect", L"断开"), 0, IDC_WIFI_DISCONNECT, fontBody_);
+    wifiDisconnectButton_ = button(L"", 0, IDC_WIFI_DISCONNECT, fontBody_);
     networkView_ = make(0, WC_LISTVIEWW, L"",
                         LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER |
                             LVS_OWNERDRAWFIXED | WS_TABSTOP,
@@ -2246,109 +2391,79 @@ void App::createControls() {
         LVCOLUMNW column{};
         column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM | LVCF_FMT;
         column.fmt = LVCFMT_LEFT;
-        column.pszText = const_cast<wchar_t*>(tr(L"Network", L"网络"));
+        column.pszText = const_cast<wchar_t*>(L"");
         column.cx = S(360);
         column.iSubItem = 0;
         ListView_InsertColumn(networkView_, 0, &column);
-        column.pszText = const_cast<wchar_t*>(tr(L"Signal", L"信号"));
+        column.pszText = const_cast<wchar_t*>(L"");
         column.cx = S(90);
         column.iSubItem = 1;
         ListView_InsertColumn(networkView_, 1, &column);
-        column.pszText = const_cast<wchar_t*>(tr(L"Security", L"安全性"));
+        column.pszText = const_cast<wchar_t*>(L"");
         column.cx = S(76);
         column.iSubItem = 2;
         ListView_InsertColumn(networkView_, 2, &column);
         HWND header = ListView_GetHeader(networkView_);
         if (header) SendMessageW(header, WM_SETFONT, reinterpret_cast<WPARAM>(fontLabel_), TRUE);
     }
-    listenLabel_ = label(tr(L"Proxy",L"代理"), IDC_LISTEN_LABEL, fontHeading_);
-    portLabel_ = label(tr(L"Port",L"端口"), IDC_PORT_LABEL, fontBody_);
+    listenLabel_ = label(L"", IDC_LISTEN_LABEL, fontHeading_);
+    portLabel_ = label(L"", IDC_PORT_LABEL, fontBody_);
     proxyAddressEdit_ = edit(L"", ES_AUTOHSCROLL, IDC_PROXY_ADDRESS, fontBody_, 15, 6);
     proxyPortEdit_ = edit(L"", ES_AUTOHSCROLL | ES_NUMBER, IDC_PROXY_PORT, fontBody_, 5, 6);
     proxyInfoLabel_ = label(L"", IDC_PROXY_STATUS, fontSmall_, SS_RIGHT | SS_ENDELLIPSIS);
     proxyStatsLabel_ = label(L"", IDC_PROXY_STATS, fontSmall_, SS_ENDELLIPSIS | SS_NOTIFY);
     trafficStatsLabel_ = label(L"", IDC_TRAFFIC_STATS, fontSmall_, SS_RIGHT | SS_ENDELLIPSIS | SS_NOTIFY);
 
-    const wchar_t* names[FieldCount] = {
-        tr(L"USB VID (hex)", L"USB VID（十六进制）"), tr(L"USB PID (hex)", L"USB PID（十六进制）"), tr(L"Manufacturer", L"厂商字符串"),
-        tr(L"Tunnels (1–128)", L"隧道上限 (1–128)"), tr(L"Wi-Fi power", L"无线功耗"), tr(L"Status LED", L"状态指示灯"), tr(L"Wi-Fi region", L"无线区域"),
-        tr(L"Join (10–60 s)", L"连接 (10–60 秒)"), tr(L"Retry (1–10 s)", L"重试 (1–10 秒)"), tr(L"TCP (5–60 s)", L"TCP (5–60 秒)"), tr(L"Signal refresh", L"信号刷新"),
-        tr(L"IPv4 address", L"IPv4 地址"), tr(L"Subnet mask", L"子网掩码"), tr(L"Gateway", L"网关"), tr(L"DNS server", L"DNS 服务器"),
-        tr(L"Join at startup", L"启动时连接"), tr(L"Reconnect", L"自动重连"), tr(L"Active slot", L"当前槽位"), tr(L"Erase this slot", L"清除此槽位")
-    };
     for (int i = 0; i < FieldCount; ++i) {
         int id = IDC_PICO_FIELD + i;
         if (settingCheckbox(i)) {
-            inputs_[i] = make(0, L"BUTTON", names[i], BS_AUTOCHECKBOX | WS_TABSTOP, id, fontBody_);
+            inputs_[i] = make(0, L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, id, fontBody_);
             continue;
         }
-        settingLabels_[i] = label(names[i], IDC_PICO_LABEL + i, fontLabel_);
+        settingLabels_[i] = label(L"", IDC_PICO_LABEL + i, fontLabel_);
         if (settingEdit(i)) {
             bool ip = i >= Address && i <= Dns;
             bool hex = i == UsbVid || i == UsbPid;
             int limit = ip ? 15 : hex ? 4 : i == Manufacturer ? static_cast<int>(PW_USB_MANUFACTURER_UNITS) : 3;
             inputs_[i] = edit(L"", ES_AUTOHSCROLL | (ip || hex || i == Manufacturer ? 0 : ES_NUMBER), id, fontBody_, limit, 5);
             if (ip) SendMessageW(inputs_[i], EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(
-                i == Address ? L"DHCP" : i == Dns ? tr(L"Automatic", L"自动") : L"—"));
+                i == Address ? L"DHCP" : L"—"));
         } else {
             inputs_[i] = make(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP, id, fontBody_);
             SendMessageW(inputs_[i], CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(22));
         }
     }
-    auto options = [&](int field, std::initializer_list<const wchar_t*> items) {
-        for (auto item : items) SendMessageW(inputs_[field], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
-    };
-    options(Power, {tr(L"Performance", L"性能优先"), tr(L"Off", L"关闭"), tr(L"Max savings", L"最大节能")});
-    options(Led, {tr(L"Normal", L"常规"), tr(L"Errors only", L"仅错误"), tr(L"Off", L"关闭")});
-    options(Region, {tr(L"China", L"中国"), tr(L"United States", L"美国"), tr(L"Japan", L"日本"), tr(L"United Kingdom", L"英国"), tr(L"Germany", L"德国"), tr(L"Canada", L"加拿大"), tr(L"Australia", L"澳大利亚"), tr(L"Worldwide", L"全球")});
-    options(Profile, {tr(L"Slot 1", L"槽位 1"), tr(L"Slot 2", L"槽位 2"), tr(L"Slot 3", L"槽位 3")});
     for (int i = 1; i <= 20; ++i) {
         std::wstring value = std::to_wstring(i / 2) + (i % 2 ? L".5 s" : L" s");
         SendMessageW(inputs_[SignalTime], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(value.c_str()));
     }
-    backup_ = button(tr(L"Back up", L"备份"), 0, IDC_BACKUP, fontSmall_);
-    restore_ = button(tr(L"Restore", L"恢复"), 0, IDC_RESTORE, fontSmall_);
-    picoSaveButton_ = button(tr(L"Save to Pico", L"保存到 Pico"), 0, IDC_PICO_SAVE, fontBody_);
+    backup_ = button(L"", 0, IDC_BACKUP, fontSmall_);
+    restore_ = button(L"", 0, IDC_RESTORE, fontSmall_);
+    picoSaveButton_ = button(L"", 0, IDC_PICO_SAVE, fontBody_);
     picoMessageLabel_ = label(L"", IDC_PICO_MESSAGE, fontSmall_, SS_ENDELLIPSIS);
-    autoStartCheck_ = make(0, L"BUTTON", tr(L"Start with Windows", L"开机启动"), BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART, fontBody_);
+    autoStartCheck_ = make(0, L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_AUTOSTART, fontBody_);
     group_ = make(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP, IDC_GROUP, fontHeading_);
-    for (auto name : {tr(L"General",L"常规"),tr(L"Connection",L"连接"),
-                      tr(L"Proxy",L"代理"),tr(L"Traffic",L"流量"),
-                      tr(L"Browser",L"浏览器"),tr(L"Activity",L"日志"),L"Pico 2 W"})
-        SendMessageW(group_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
-    SendMessageW(group_, CB_SETCURSEL, 0, 0);
     note_ = label(L"", 0, fontSmall_, SS_ENDELLIPSIS);
+    clearHistory_ = button(L"", 0, IDC_CLEAR_HISTORY, fontSmall_);
+    clearCache_ = button(L"", 0, IDC_CLEAR_CACHE, fontSmall_);
     action_ = button(L"", 0, IDC_ACTION, fontSmall_);
-    reset_ = button(tr(L"Reset section", L"重置本组"), 0, IDC_RESET, fontSmall_);
+    reset_ = button(L"", 0, IDC_RESET, fontSmall_);
     for (int i = 0; i < p::Count; ++i) {
         const auto& o = p::options[i];
-        auto name = tr(o.en, o.zh);
         if (!o.choices) {
-            pref_[i] = make(0, L"BUTTON", name, BS_AUTOCHECKBOX | WS_TABSTOP, IDC_PREF + i, fontBody_);
+            pref_[i] = make(0, L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP, IDC_PREF + i, fontBody_);
             SendMessageW(pref_[i], BM_SETCHECK, p::value[i], 0);
         } else {
-            prefLabel_[i] = label(name, 0, fontSmall_);
+            prefLabel_[i] = label(L"", 0, fontSmall_);
             if (!*o.choices) {
                 pref_[i] = edit(L"", ES_AUTOHSCROLL, IDC_PREF + i, fontBody_, i == p::Preferred ? 12 : 2048, 4);
                 SetWindowTextW(pref_[i], (i == p::Preferred ? p::preferred : p::homepage).c_str());
-                if (i == p::Preferred) SendMessageW(pref_[i], EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr(L"Auto / COM10", L"自动 / COM10")));
             } else {
                 pref_[i] = make(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP, IDC_PREF + i, fontBody_);
-                std::wstring list = o.choices;
-                if (p::chinese && i == p::Theme) list = tr(L"System|Light|Dark", L"跟随系统|浅色|深色");
-                if (p::chinese && i == p::Level) list = tr(L"Errors|Normal|Debug", L"错误|常规|调试");
-                for (size_t pos = 0; pos != list.npos;) {
-                    size_t end = list.find(L'|', pos);
-                    auto item = list.substr(pos, end - pos);
-                    if (item == L"Auto") item = tr(L"Auto", L"自动");
-                    if (item == L"Off") item = tr(L"Off", L"关闭");
-                    SendMessageW(pref_[i], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
-                    pos = end == list.npos ? end : end + 1;
-                }
-                SendMessageW(pref_[i], CB_SETCURSEL, p::value[i], 0);
             }
         }
     }
+    localizeControls();
     logEdit_ = make(0, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, IDC_LOG, fontMono_);
     logBar_ = make(0, L"STATIC", L"", SS_NOTIFY, 0, fontBody_);
     SetWindowSubclass(logBar_, scrollBarProc, 1, reinterpret_cast<DWORD_PTR>(logEdit_));
@@ -2359,6 +2474,92 @@ void App::createControls() {
     SendMessageW(portCombo_, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), S(22));
     RECT comboRect{};
     if (portCombo_ && GetWindowRect(portCombo_, &comboRect)) comboClosedHeight_ = comboRect.bottom - comboRect.top;
+}
+
+void App::localizeControls() {
+    SetWindowTextW(tabHome_, tr(L"Home", L"首页"));
+    SetWindowTextW(tabSettings_, tr(L"Settings", L"设置"));
+    SetWindowTextW(refreshButton_, tr(L"Refresh", L"刷新"));
+    SetWindowTextW(menuButton_, tr(L"Menu", L"菜单"));
+    SetWindowTextW(wifiDisconnectButton_, tr(L"Disconnect", L"断开"));
+    SetWindowTextW(listenLabel_, tr(L"Proxy",L"代理"));
+    SetWindowTextW(portLabel_, tr(L"Port",L"端口"));
+    SetWindowTextW(backup_, tr(L"Back up", L"备份"));
+    SetWindowTextW(restore_, tr(L"Restore", L"恢复"));
+    SetWindowTextW(picoSaveButton_, tr(L"Save to Pico", L"保存到 Pico"));
+    SetWindowTextW(autoStartCheck_, tr(L"Start with Windows", L"开机启动"));
+    SetWindowTextW(reset_, tr(L"Reset section", L"重置本组"));
+    SetWindowTextW(clearHistory_, tr(L"Clear history", L"清除历史记录"));
+    SetWindowTextW(clearCache_, tr(L"Clear cache", L"清除缓存"));
+    const wchar_t* headers[] = {tr(L"Network", L"网络"), tr(L"Signal", L"信号"), tr(L"Security", L"安全性")};
+    for (int i = 0; i < 3; ++i) {
+        LVCOLUMNW column{};
+        column.mask = LVCF_TEXT;
+        column.pszText = const_cast<wchar_t*>(headers[i]);
+        ListView_SetColumn(networkView_, i, &column);
+    }
+    const wchar_t* names[FieldCount] = {
+        tr(L"USB VID (hex)", L"USB VID（十六进制）"), tr(L"USB PID (hex)", L"USB PID（十六进制）"), tr(L"Manufacturer", L"厂商字符串"),
+        tr(L"Tunnels (1–128)", L"隧道上限 (1–128)"), tr(L"Wi-Fi power", L"无线功耗"), tr(L"Status LED", L"状态指示灯"), tr(L"Wi-Fi region", L"无线区域"),
+        tr(L"Join (10–60 s)", L"连接 (10–60 秒)"), tr(L"Retry (1–10 s)", L"重试 (1–10 秒)"), tr(L"TCP (5–60 s)", L"TCP (5–60 秒)"), tr(L"Signal refresh", L"信号刷新"),
+        tr(L"IPv4 address", L"IPv4 地址"), tr(L"Subnet mask", L"子网掩码"), tr(L"Gateway", L"网关"), tr(L"DNS server", L"DNS 服务器"),
+        tr(L"Join at startup", L"启动时连接"), tr(L"Reconnect", L"自动重连"), tr(L"Active slot", L"当前槽位"), tr(L"Erase this slot", L"清除此槽位")
+    };
+    for (int i = 0; i < FieldCount; ++i)
+        SetWindowTextW(settingCheckbox(i) ? inputs_[i] : settingLabels_[i], names[i]);
+    SendMessageW(inputs_[Dns], EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr(L"Automatic", L"自动")));
+    auto options = [&](int field, std::initializer_list<const wchar_t*> items) {
+        auto selected = SendMessageW(inputs_[field], CB_GETCURSEL, 0, 0);
+        SendMessageW(inputs_[field], CB_RESETCONTENT, 0, 0);
+        for (auto item : items) SendMessageW(inputs_[field], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
+        SendMessageW(inputs_[field], CB_SETCURSEL, selected, 0);
+    };
+    options(Power, {tr(L"Performance", L"性能优先"), tr(L"Off", L"关闭"), tr(L"Max savings", L"最大节能")});
+    options(Led, {tr(L"Normal", L"常规"), tr(L"Errors only", L"仅错误"), tr(L"Off", L"关闭")});
+    options(Region, {tr(L"China", L"中国"), tr(L"United States", L"美国"), tr(L"Japan", L"日本"), tr(L"United Kingdom", L"英国"), tr(L"Germany", L"德国"), tr(L"Canada", L"加拿大"), tr(L"Australia", L"澳大利亚"), tr(L"Worldwide", L"全球")});
+    refreshProfiles(true);
+    SendMessageW(group_, CB_RESETCONTENT, 0, 0);
+    for (auto name : {tr(L"General",L"常规"),tr(L"Connection",L"连接"),
+                      tr(L"Proxy",L"代理"),tr(L"Traffic",L"流量"),
+                      tr(L"Browser",L"浏览器"),tr(L"Activity",L"日志"),L"Pico 2 W"})
+        SendMessageW(group_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+    SendMessageW(group_, CB_SETCURSEL, groupIndex_, 0);
+    SendMessageW(pref_[p::Preferred], EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(tr(L"Auto / COM10", L"自动 / COM10")));
+    for (int i = 0; i < p::Count; ++i) {
+        const auto& o = p::options[i];
+        SetWindowTextW(o.choices ? prefLabel_[i] : pref_[i], tr(o.en, o.zh));
+        if (!o.choices || !*o.choices) continue;
+        SendMessageW(pref_[i], CB_RESETCONTENT, 0, 0);
+        std::wstring list = o.choices;
+        if (i == p::Theme) list = tr(L"System|Light|Dark", L"跟随系统|浅色|深色");
+        if (i == p::Level) list = tr(L"Errors|Normal|Debug", L"错误|常规|调试");
+        for (size_t pos = 0; pos != list.npos;) {
+            size_t end = list.find(L'|', pos);
+            auto item = list.substr(pos, end - pos);
+            if (item == L"Auto") item = tr(L"Auto", L"自动");
+            if (item == L"Off") item = tr(L"Off", L"关闭");
+            SendMessageW(pref_[i], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item.c_str()));
+            pos = end == list.npos ? end : end + 1;
+        }
+        SendMessageW(pref_[i], CB_SETCURSEL, p::value[i], 0);
+    }
+}
+
+void App::refreshLanguage() {
+    auto language = p::resolveLanguage(p::value[p::Language], GetUserDefaultUILanguage());
+    if (language == p::language) return;
+    p::language = language;
+    localizeControls();
+    if (ListView_GetItemCount(networkView_)) populateNetworks(true);
+    updateUiState();
+    layout();
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    about_->refreshLanguage();
+    details_->refreshLanguage();
+    updateDetails();
+    connections_->refreshLanguage();
+    browser_->refreshLanguage();
+    documents_->refreshLanguage();
 }
 
 void App::updatePageVisibility() {
@@ -2379,6 +2580,8 @@ void App::updatePageVisibility() {
     show(reset_, !device);
     show(note_, !device);
     show(action_, groupIndex_ == p::Browser || groupIndex_ == p::Activity);
+    show(clearHistory_, groupIndex_ == p::Browser);
+    show(clearCache_, groupIndex_ == p::Browser);
     show(autoStartCheck_, groupIndex_ == p::General);
     for (auto h : {portLabel_, proxyAddressEdit_, proxyPortEdit_}) show(h, groupIndex_ == p::Proxy);
     ShowWindow(listenLabel_, !mini_ && groupIndex_ == p::Proxy ? SW_SHOWNA : SW_HIDE);
@@ -2564,7 +2767,7 @@ void App::layout() {
         MoveWindow(backup_, right - S(162), y, S(78), row, TRUE);
         MoveWindow(restore_, right - S(78), y, S(78), row, TRUE);
         MoveWindow(reset_, right - S(110), y, S(110), row, TRUE);
-        MoveWindow(action_, right - S(257), y, S(141), row, TRUE);
+        if (groupIndex_ == p::Activity) MoveWindow(action_, right - S(257), y, S(141), row, TRUE);
         y += S(34);
         if (groupIndex_ != p::Device) {
             int index = 0;
@@ -2599,10 +2802,18 @@ void App::layout() {
                 MoveWindow(autoStartCheck_, pad + index % columns * cell, y + index / columns * step, cell - gap, row, TRUE);
                 ++index;
             }
-            MoveWindow(note_, pad, y + (index + columns - 1) / columns * step, right - pad, row, TRUE);
-            SetWindowTextW(action_, groupIndex_ == p::Browser ? tr(L"Clear browser data",L"清除浏览数据") : tr(L"Clear activity",L"清空日志"));
-            SetWindowTextW(note_, groupIndex_ == p::General ? tr(L"* Applies after restarting PicoWisp.",L"* 重启应用后生效。") :
-                groupIndex_ == p::Browser ? tr(L"Changes apply to the next browser window.",L"下次打开浏览器时生效。") :
+            int noteY = y + (index + columns - 1) / columns * step;
+            MoveWindow(note_, pad, noteY, right - pad, row, TRUE);
+            if (groupIndex_ == p::Browser) {
+                int stride = std::min(S(168), (right - pad + gap) / 3);
+                int x = pad;
+                for (HWND button : {clearHistory_, clearCache_, action_}) {
+                    MoveWindow(button, x, noteY + step, stride - gap, row, TRUE);
+                    x += stride;
+                }
+            }
+            SetWindowTextW(action_, groupIndex_ == p::Browser ? tr(L"Clear all data",L"清除全部数据") : tr(L"Clear activity",L"清空日志"));
+            SetWindowTextW(note_, groupIndex_ == p::Browser ? tr(L"Changes apply to the next browser window.",L"下次打开浏览器时生效。") :
                 groupIndex_ == p::Proxy ? tr(L"Stop the proxy to edit. LAN access has no authentication.",L"停止代理后可编辑。局域网访问无身份验证。") :
                 groupIndex_ == p::Activity ? tr(L"Disk logs may contain destination hosts.",L"磁盘日志可能包含访问的主机名。") : L"");
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2619,7 +2830,7 @@ void App::layout() {
             int inputTop = lineTop;
             if (!wide) {
                 if (settingLabels_[i]) {
-                    int labelWidth = S(p::chinese ? 132 : 112);
+                    int labelWidth = S(p::language != p::English ? 132 : 112);
                     MoveWindow(settingLabels_[i], x, lineTop, labelWidth, row, TRUE);
                     x += labelWidth;
                     w -= labelWidth;
@@ -3012,6 +3223,8 @@ void App::changePref(int i) {
         if (n < 0) return;
         p::value[i] = n;
         p::write(o.key, std::to_wstring(n));
+        if (i == p::Language) refreshLanguage();
+        if (i == p::Theme) refreshTheme();
         if (i == p::Top) SetWindowPos(hwnd_, n ? HWND_TOPMOST : HWND_NOTOPMOST, 0,0,0,0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         if (i == p::Interval || i == p::Duration) {
             traffic_.clear();
@@ -3216,10 +3429,10 @@ void App::updateProxyInfo() {
     InvalidateRect(proxyInfoLabel_, nullptr, TRUE);
 }
 
-void App::refreshProfiles() {
+void App::refreshProfiles(bool force) {
     auto names = session_ ? session_->deviceInfo().profiles : std::vector<std::string>{};
     HWND box = inputs_[Profile];
-    if (names == profiles_ || dropOwner_ == box) return;
+    if ((!force && names == profiles_) || dropOwner_ == box) return;
     auto selected = SendMessageW(box, CB_GETCURSEL, 0, 0);
     profiles_ = std::move(names);
     SendMessageW(box, CB_RESETCONTENT, 0, 0);
@@ -3712,7 +3925,7 @@ void App::showTrayMenu(HWND anchor, bool dropdown) {
     y = std::max<int>(work.top, std::min<int>(y, work.bottom - height));
     hotCommand_ = selectedRow_;
     popup_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"PicoWisp",
-        WS_POPUP, x, y, width, height, hwnd_, nullptr, instance_, this);
+        WS_POPUP, x, y, width, height, dropdown ? GetParent(anchor) : hwnd_, nullptr, instance_, this);
     if (!popup_) { dropOwner_ = nullptr; return; }
     HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, S(12), S(12));
     if (region && !SetWindowRgn(popup_, region, FALSE)) DeleteObject(region);
@@ -3748,7 +3961,8 @@ LRESULT CALLBACK App::menuProc(HWND window, UINT msg, WPARAM key, LPARAM param) 
         if (GetCapture() == window) ReleaseCapture();
         DestroyWindow(window);
         if (owner) {
-            if (GetForegroundWindow() == self->hwnd_) SetFocus(owner);
+            HWND parent = GetParent(owner);
+            if (GetForegroundWindow() == parent) SetFocus(owner);
             if (command && IsWindowEnabled(owner) && command <= rows.size()) {
                 // The serial-port list may change while the popup is open.
                 auto index = command - 1;
@@ -3758,7 +3972,7 @@ LRESULT CALLBACK App::menuProc(HWND window, UINT msg, WPARAM key, LPARAM param) 
                 SendMessageW(owner, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(text.data()));
                 if (rows[index].label != text.c_str() || SendMessageW(owner, CB_GETCURSEL, 0, 0) == index) return;
                 SendMessageW(owner, CB_SETCURSEL, index, 0);
-                SendMessageW(self->hwnd_, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(owner), CBN_SELCHANGE), reinterpret_cast<LPARAM>(owner));
+                SendMessageW(parent, WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(owner), CBN_SELCHANGE), reinterpret_cast<LPARAM>(owner));
             }
         } else if (command) PostMessageW(self->hwnd_, WM_APP_MENU, command, 0);
     };
@@ -3832,7 +4046,10 @@ LRESULT CALLBACK App::menuProc(HWND window, UINT msg, WPARAM key, LPARAM param) 
         }
         case WM_PAINT: {
             PAINTSTRUCT ps{};
-            HDC dc = BeginPaint(window, &ps);
+            HDC target = BeginPaint(window, &ps);
+            auto& buffer = self->menuBuffer_;
+            bool buffered = buffer.ensure(target, bounds.right, bounds.bottom);
+            HDC dc = buffered ? buffer.dc : target;
             int saved = SaveDC(dc);
             theme::roundedBox(dc, bounds, S(12), theme::kSurface, theme::kBorder);
             SetBkMode(dc, TRANSPARENT);
@@ -3863,6 +4080,7 @@ LRESULT CALLBACK App::menuProc(HWND window, UINT msg, WPARAM key, LPARAM param) 
                 theme::roundedBox(dc, grip, S(4), color, color);
             }
             RestoreDC(dc, saved);
+            if (buffered) BitBlt(target, 0, 0, bounds.right, bounds.bottom, dc, 0, 0, SRCCOPY);
             EndPaint(window, &ps);
             return 0;
         }
@@ -4372,7 +4590,6 @@ void App::createWifiDialog(const std::wstring& ssid, bool manual, bool openNetwo
         wc.lpfnWndProc = &App::wifiDialogProc;
         wc.hInstance = instance_;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = whiteBrush_;
         wc.lpszClassName = L"PicoWispWifiDialog";
         if (!RegisterClassExW(&wc)) return;
         registered = true;
@@ -4480,6 +4697,10 @@ LRESULT CALLBACK App::wifiDialogProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 
 LRESULT App::handleWifiDialogMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
+        case WM_APP_DROPDOWN:
+            if (reinterpret_cast<HWND>(wParam) == wifiDlgSlot_ && IsWindowEnabled(wifiDlgSlot_))
+                showTrayMenu(wifiDlgSlot_, true);
+            return 0;
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE) showWifiPassword(false);
             break;
@@ -4918,6 +5139,9 @@ LRESULT App::handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
             RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
             return 0;
         }
+        case WM_SETTINGCHANGE:
+            if (!p::value[p::Theme] && documents_) refreshTheme();
+            return DefWindowProcW(hwnd, message, wParam, lParam);
         case WM_CREATE:
             scaleFonts(GetDpiForWindow(hwnd_));
             createControls();
@@ -5090,12 +5314,25 @@ LRESULT App::handleMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
                 if (code == static_cast<UINT>(!items ? BN_CLICKED : *items ? CBN_SELCHANGE : EN_KILLFOCUS)) changePref(i);
                 return 0;
             }
-            if (id == IDC_ACTION && code == BN_CLICKED) {
-                if (groupIndex_ == p::Activity) SetWindowTextW(logEdit_, L"");
-                if (groupIndex_ == p::Browser) {
-                    if (!browser_->isOpen()) prompt(hwnd_, tr(L"Open the browser first.",L"请先打开浏览器。"),L"PicoWisp",MB_OK);
-                    else if (prompt(hwnd_,tr(L"Clear cookies, history and cache for the open profile?",L"清除当前浏览器配置的 Cookie、历史记录和缓存？"),L"PicoWisp",MB_YESNO|MB_DEFBUTTON2)==IDYES) browser_->clearData();
+            if (id == IDC_ACTION && code == BN_CLICKED && groupIndex_ == p::Activity) {
+                SetWindowTextW(logEdit_, L"");
+                return 0;
+            }
+            if (groupIndex_ == p::Browser && code == BN_CLICKED &&
+                (id == IDC_CLEAR_HISTORY || id == IDC_CLEAR_CACHE || id == IDC_ACTION)) {
+                if (!browser_->isOpen()) {
+                    prompt(hwnd_, tr(L"Open the browser first.", L"请先打开浏览器。"), L"PicoWisp", MB_OK);
+                    return 0;
                 }
+                using Data = BrowserWindow::Data;
+                auto kind = id == IDC_CLEAR_HISTORY ? Data::History : id == IDC_CLEAR_CACHE ? Data::Cache : Data::All;
+                const auto* question = kind == Data::History ?
+                    tr(L"Clear browsing history and address suggestions?", L"清除浏览历史记录和地址栏补全记录？") :
+                    kind == Data::Cache ? tr(L"Clear cached files and website caches?", L"清除缓存文件和网站缓存？") :
+                    tr(L"Clear all data for the open browser profile, including cookies and saved passwords?",
+                       L"清除当前浏览器配置的全部数据，包括 Cookie 和已保存的密码？");
+                if (prompt(hwnd_, question, L"PicoWisp", MB_YESNO | MB_DEFBUTTON2) == IDYES)
+                    browser_->clearData(kind);
                 return 0;
             }
             if (id == IDC_RESET && code == BN_CLICKED && groupIndex_ != p::Device) {

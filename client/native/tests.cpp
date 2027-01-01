@@ -5,6 +5,7 @@
 #include "proxy.h"
 #include "session.h"
 #include "preferences.h"
+#include "address_history.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -50,7 +51,8 @@ public:
     explicit MemoryStream(std::string response) : response_(std::move(response)) {}
 
     int read(uint8_t* buffer, int length, CloseReason* error) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&] { return closed_ || !written_.empty(); });
         if (closed_) {
             *error = CloseReason::Aborted;
             return -1;
@@ -72,17 +74,22 @@ public:
             return false;
         }
         written_.append(reinterpret_cast<const char*>(data), length);
+        cv_.notify_all();
         return true;
     }
+
+    void finishUpload() override {}
 
     void close() override {
         std::lock_guard<std::mutex> lock(mu_);
         closed_ = true;
+        cv_.notify_all();
     }
 
     void cancel() override {
         std::lock_guard<std::mutex> lock(mu_);
         closed_ = true;
+        cv_.notify_all();
     }
 
     std::string written() const {
@@ -92,6 +99,7 @@ public:
 
 private:
     mutable std::mutex mu_;
+    std::condition_variable cv_;
     std::string response_;
     size_t offset_ = 0;
     std::string written_;
@@ -142,6 +150,17 @@ public:
         return true;
     }
 
+    void finishUpload() override {
+        std::lock_guard<std::mutex> lock(mu_);
+        finished_ = true;
+        cv_.notify_all();
+    }
+
+    bool waitUploadEnd() {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(2), [&] { return finished_; });
+    }
+
     void close() override {
         std::lock_guard<std::mutex> lock(mu_);
         proxyClosed_ = true;
@@ -186,6 +205,7 @@ private:
     std::condition_variable cv_;
     std::deque<uint8_t> toProxy_;
     std::deque<uint8_t> fromProxy_;
+    bool finished_ = false;
     bool serverClosed_ = false;
     bool proxyClosed_ = false;
     bool cancelled_ = false;
@@ -572,7 +592,7 @@ void testCrcAndFrameRoundTrip() {
     CHECK(decodeProfiles({0, 0, 0, 1}).empty());
     CHECK(decodeProfiles({0, 0, 2, 'a'}).empty());
     CHECK(decodeProfiles({0, 0}).empty());
-    auto info = decodeDeviceInfo({1, 2, 3, 4, 14, 160, 45, '1', '.', '0', '.', '0'});
+    auto info = decodeDeviceInfo({1, 2, 3, 4, 14, 160, 45, '1', '.', '0', '.', '1'});
     CHECK(info.ringCount == 14 && !info.peaks.sampled);
     sample.resize(PW_PERF_COUNT * 4);
     sample[PW_rings_peak * 4] = 6;
@@ -585,7 +605,7 @@ void testCrcAndFrameRoundTrip() {
     sample.pop_back();
     sample[PW_rings_peak * 4] = 9;
     CHECK(perfRow(sample, &info.peaks).empty() && info.peaks.rings == 6);
-    CHECK(info.version == "1.0.0" && info.uptime == 0x04030201u && info.ringBytes == 14 * 11680);
+    CHECK(info.version == "1.0.1" && info.uptime == 0x04030201u && info.ringBytes == 14 * 11680);
     CHECK(decodeDeviceInfo({1, 2, 3, 4, 14, 160, 45}).version.empty());
     CHECK(decodeDeviceInfo({1, 2, 3, 4, 14, 160, 45, 0}).version.empty());
     CHECK(static_cast<uint8_t>(MessageType::TcpTarget) == 0x91);
@@ -603,13 +623,15 @@ void testCrcAndFrameRoundTrip() {
     CHECK(savedWifi.size() == 7 && savedWifi[1] == PW_USE_SAVED_KEY && savedWifi.back() == 1);
     auto boot = encodeFrame(MessageType::Bootsel, reinterpret_cast<const uint8_t*>("BOOTSEL"), 7);
     CHECK(boot.size() == kOverhead + 7 && boot[3] == 0x0A && !memcmp(boot.data() + 6, "BOOTSEL", 7));
+    CHECK(static_cast<uint8_t>(MessageType::TcpConsumed) == 0x0B && kDownloadWindow == 32768);
+    CHECK(static_cast<uint8_t>(MessageType::TcpFin) == 0x0C);
     CHECK(static_cast<uint8_t>(MessageType::Perf) == 0x8B);
     const uint8_t vector[] = {'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     CHECK(crc16(vector, sizeof(vector)) == 0x29B1);
 
     std::vector<uint8_t> hello = encodeFrame(MessageType::Hello);
     CHECK(hello.size() == kOverhead);
-    CHECK(hello[0] == 0xA5 && hello[1] == 0x5A && hello[2] == 1 && hello[3] == 0x01);
+    CHECK(hello[0] == 0xA5 && hello[1] == 0x5A && hello[2] == 2 && hello[3] == 0x01);
     uint16_t helloCrc = crc16(hello.data() + 2, 4);
     CHECK(hello[6] == (helloCrc & 0xFF) && hello[7] == (helloCrc >> 8));
 
@@ -829,6 +851,8 @@ void testConnectTunnel() {
     CHECK(pipe->serverReceive(received, bulk.size()));
     CHECK(received == bulk);
     CHECK(capacity.load() == 8192);
+    CHECK(shutdown(sock, SD_SEND) == 0);
+    CHECK(pipe->waitUploadEnd());
     pipe->serverSend("pong");
     std::string got;
     while (got.size() < 4) {
@@ -963,6 +987,7 @@ void testConnectionActivity() {
     connector->setStream(remote);
     ProxyServer proxy(connector, 0);
     proxy.start();
+    auto before = std::chrono::system_clock::now();
     SOCKET sock = connectLocal(proxy.port());
     CHECK(sock != INVALID_SOCKET);
     if (sock == INVALID_SOCKET) {
@@ -970,7 +995,6 @@ void testConnectionActivity() {
         return;
     }
     uint16_t port = localPort(sock);
-    auto before = std::chrono::system_clock::now();
     CHECK(sendAll(sock, "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\n"
                         "Content-Length: 4\r\n\r\ndata"));
     std::string response = receiveAll(sock);
@@ -1064,6 +1088,23 @@ void testConnectionActivity() {
     closesocket(tunnel);
     pipe->serverFinish();
     tunnelProxy.stop();
+}
+
+void testBlockedInitialRequest() {
+    auto connector = std::make_shared<TestConnector>();
+    auto pipe = std::make_shared<PipeStream>();
+    pipe->blockWrites = true;
+    connector->setStream(pipe);
+    ProxyServer proxy(connector, 0);
+    proxy.idleSeconds = 1;
+    proxy.start();
+    SOCKET sock = connectLocal(proxy.port());
+    CHECK(sendAll(sock, "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"));
+    std::string sent;
+    CHECK(pipe->serverReceive(sent, 1));
+    CHECK(pipe->waitClosed(3000));
+    closesocket(sock);
+    proxy.stop();
 }
 
 void testStopCancelsTunnel(bool blocked = false, bool halfClose = false) {
@@ -1194,6 +1235,46 @@ void testPreferences() {
     }
 }
 
+void testAddressHistory() {
+    std::cout << "browser address completion, persistence and private sessions\n";
+    wchar_t temp[MAX_PATH]{}, path[MAX_PATH]{};
+    DWORD size = GetTempPathW(MAX_PATH, temp);
+    if (!size || size >= MAX_PATH || !GetTempFileNameW(temp, L"pwh", 0, path)) { CHECK(false); return; }
+    AddressHistory history;
+    history.open(path);
+    history.remember(L"https://www.baidu.com/");
+    auto baidu = history.complete(L"bai");
+    CHECK(baidu.url == L"https://www.baidu.com/" && baidu.suffix == L"du.com/");
+    CHECK(history.complete(L"www.bai").suffix == L"du.com/");
+    CHECK(history.complete(L"https://BAI").suffix == L"du.com/");
+    CHECK(history.complete(L"http://bai").url.empty());
+    history.remember(L"https://www.example.org/News");
+    CHECK(history.complete(L"example.org/N").suffix == L"ews");
+    CHECK(history.complete(L"example.org/n").url.empty());
+    history.remember(L"https://example.test/First");
+    history.remember(L"http://example.test/Second?query=secret#fragment");
+    history.remember(L"https://user:password@private.test/");
+    history.remember(L"about:blank");
+    history.remember(L"file:///local");
+    CHECK(history.complete(L"EXAM").url == L"http://example.test/Second");
+    CHECK(history.complete(L"https://exa").url == L"https://example.test/First");
+    CHECK(history.complete(L"example.test/first").url.empty());
+    CHECK(history.complete(L"private").url.empty() && history.complete(L"about").url.empty());
+    CHECK(history.complete(L"file").url.empty() && history.complete(L"").url.empty());
+    history.remember(L"https://example.test/First");
+    history.open(L"");
+    history.remember(L"https://unrecorded.test/");
+    CHECK(history.complete(L"exam").url.empty() && history.clear());
+    AddressHistory reopened;
+    reopened.open(path);
+    CHECK(reopened.complete(L"exam").url == L"https://example.test/First");
+    CHECK(reopened.complete(L"http://exa").url == L"http://example.test/Second");
+    CHECK(reopened.complete(L"unrecorded").url.empty());
+    CHECK(reopened.complete(L"baidu").suffix == L".com/");
+    CHECK(reopened.clear() && reopened.complete(L"exam").url.empty());
+    CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+}
+
 void testBrowserListener() {
     std::cout << "independent browser and application listeners\n";
     auto connector = std::make_shared<TestConnector>();
@@ -1285,12 +1366,14 @@ int main() {
     testProtocolDetection();
     testConnectionActivity();
     testDetectedTunnelProtocols();
+    testBlockedInitialRequest();
     testStopCancelsTunnel();
     testStopCancelsTunnel(true);
     testStopCancelsTunnel(true, true);
     testStopCancelsIdleClient();
     testProxyStartStopAndPortConflict();
     testPreferences();
+    testAddressHistory();
     testBrowserListener();
     testProxyLimits();
     testProxyBindAddress();

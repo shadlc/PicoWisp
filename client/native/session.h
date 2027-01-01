@@ -52,6 +52,7 @@ public:
 
     int read(uint8_t* buffer, int length, CloseReason* error) override;
     bool write(const uint8_t* data, size_t length, CloseReason* error) override;
+    void finishUpload() override;
     void close() override;
     void cancel() override;
 
@@ -77,6 +78,7 @@ private:
     std::deque<std::vector<uint8_t>> incoming_;
     std::vector<uint8_t> current_;
     size_t currentOffset_ = 0;
+    uint16_t consumed_ = 0;
     int credit_ = 0;
     bool opened_ = false;
     bool openFailed_ = false;
@@ -125,8 +127,7 @@ public:
                                           CloseReason* error,
                                           const std::atomic<bool>* cancel) override;
     void attachActivity(const IByteStream* stream, std::shared_ptr<ConnectionActivity> activity) override;
-    bool sendTcpData(int id, const uint8_t* data, size_t length);
-    bool sendTcpClose(int id);
+    void closeConnections(const std::vector<uint64_t>& serials);
     std::vector<ActiveConnection> activeConnections() const;
     std::vector<ClosedConnection> closedConnections() const;
 
@@ -140,7 +141,7 @@ private:
     void handleLost(const std::wstring& error);
     ActiveConnection snapshotConnection(size_t id, const TunnelInfo& tunnel) const;
     void rememberClosed(size_t id);
-    bool writeFrames(const std::vector<uint8_t>& frame, int stream = -1);
+    bool writeFrames(const std::vector<uint8_t>& frame, const PicoStream* stream = nullptr, bool upload = false);
     std::atomic<unsigned> uploading_{0};
     struct UploadSample {
         struct Timing {

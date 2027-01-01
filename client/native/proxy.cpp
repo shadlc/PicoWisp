@@ -630,25 +630,9 @@ void ProxyServer::handleClient(Client* client) {
             remote->close();
             return;
         }
-        if (!head->leftover.empty()) {
-            CloseReason writeReason = CloseReason::Aborted;
-            if (!remote->write(head->leftover.data(), head->leftover.size(), &writeReason)) {
-                if (!client->cancelled.load()) {
-                    log(L"Tunnel closed " + utf8ToWide(host) + L":" + std::to_wstring(port) + L": " +
-                        closeReasonError(writeReason));
-                }
-                remote->close();
-                return;
-            }
-            bytesUp_.fetch_add(static_cast<uint64_t>(head->leftover.size()));
-            client->activity->bytesUp.fetch_add(static_cast<uint64_t>(head->leftover.size()),
-                                                std::memory_order_relaxed);
-            ProtocolSniffer earlyUpload(port, false);
-            earlyUpload.feed(head->leftover.data(), head->leftover.size(), *client->activity);
-        }
         log(L"CONNECT " + utf8ToWide(host) + L":" + std::to_wstring(port));
         std::wstring failure;
-        relay(local, remote, client, port, failure);
+        relay(local, remote, client, port, head->leftover.data(), head->leftover.size(), failure);
         if (!failure.empty() && !client->cancelled.load()) {
             log(L"Tunnel closed " + utf8ToWide(host) + L":" + std::to_wstring(port) + L": " + failure);
         }
@@ -691,22 +675,10 @@ void ProxyServer::handleClient(Client* client) {
     }
     outgoing += "Connection: close\r\n\r\n";
     outgoing.append(reinterpret_cast<const char*>(head->leftover.data()), head->leftover.size());
-    CloseReason writeReason = CloseReason::Aborted;
-    if (!remote->write(reinterpret_cast<const uint8_t*>(outgoing.data()), outgoing.size(),
-                       &writeReason)) {
-        if (!client->cancelled.load()) {
-            log(L"HTTP forward closed " + utf8ToWide(target.host) + L":" +
-                std::to_wstring(target.port) + L": " + closeReasonError(writeReason));
-        }
-        remote->close();
-        return;
-    }
-    bytesUp_.fetch_add(static_cast<uint64_t>(outgoing.size()));
-    client->activity->bytesUp.fetch_add(static_cast<uint64_t>(outgoing.size()), std::memory_order_relaxed);
     log(utf8ToWide(request.method) + L" http://" + utf8ToWide(target.host) + L":" +
         std::to_wstring(target.port));
     std::wstring failure;
-    relay(local, remote, client, 0, failure);
+    relay(local, remote, client, 0, reinterpret_cast<const uint8_t*>(outgoing.data()), outgoing.size(), failure);
     if (!failure.empty() && !client->cancelled.load()) {
         log(L"HTTP forward closed " + utf8ToWide(target.host) + L":" + std::to_wstring(target.port) +
             L": " + failure);
@@ -715,7 +687,7 @@ void ProxyServer::handleClient(Client* client) {
 }
 
 void ProxyServer::relay(SOCKET local, const std::shared_ptr<IByteStream>& remote, Client* client, uint16_t port,
-                        std::wstring& failure) {
+                        const uint8_t* initial, size_t initialSize, std::wstring& failure) {
     failure.clear();
     const bool inspect = port != 0;
     ProtocolSniffer upload(port, false), download(port, true);
@@ -743,26 +715,36 @@ void ProxyServer::relay(SOCKET local, const std::shared_ptr<IByteStream>& remote
         std::wstring error;
         for (;;) {
             if (abortPump.load() || client->cancelled.load()) break;
-            int count = recv(local, reinterpret_cast<char*>(buffer.data()),
-                             static_cast<int>(buffer.size()), 0);
+            const uint8_t* data = buffer.data();
+            int count;
+            if (initialSize) {
+                data = initial;
+                count = static_cast<int>(initialSize);
+                initialSize = 0;
+            } else {
+                count = recv(local, reinterpret_cast<char*>(buffer.data()), static_cast<int>(buffer.size()), 0);
+            }
             if (count > 0) {
                 CloseReason reason = CloseReason::Aborted;
                 writing = true;
-                bool ok = remote->write(buffer.data(), static_cast<size_t>(count), &reason);
+                bool ok = remote->write(data, static_cast<size_t>(count), &reason);
                 writing = false;
                 if (!ok) {
+                    // The reader drains any response queued before the remote close.
+                    if (reason == CloseReason::Normal || reason == CloseReason::Aborted) return;
                     if (!client->cancelled.load()) error = closeReasonError(reason);
                     break;
                 }
                 if (idleSeconds) lastIo = GetTickCount64();
                 bytesUp_.fetch_add(static_cast<uint64_t>(count));
                 client->activity->bytesUp.fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
-                if (inspect) upload.feed(buffer.data(), static_cast<size_t>(count), *client->activity);
+                if (inspect) upload.feed(data, static_cast<size_t>(count), *client->activity);
                 u_long pending = 0;
                 if (onUploadQueue && ioctlsocket(local, FIONREAD, &pending) == 0)
                     onUploadQueue(capacity, pending);
             } else if (count == 0) {
-                break;
+                remote->finishUpload();
+                return;
             } else {
                 int code = WSAGetLastError();
                 if (code == WSAETIMEDOUT || code == WSAEWOULDBLOCK) {
@@ -809,7 +791,7 @@ void ProxyServer::relay(SOCKET local, const std::shared_ptr<IByteStream>& remote
 
     {
         std::unique_lock<std::mutex> lock(mu);
-        while (!firstDone) {
+        while (!firstDone && !client->activity->closeRequested.load() && !client->cancelled.load()) {
             ULONGLONG wait = 250;
             if (idleSeconds) {
                 auto deadline = lastIo.load() + idleSeconds * 1000ULL;

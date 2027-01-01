@@ -75,6 +75,7 @@ inline const wchar_t* tunnelProtocolName(TunnelProtocol protocol) {
 // Immutable client details plus counters shared by the proxy and the connections window.
 struct ConnectionActivity {
     // The relay publishes a detected application protocol while the UI snapshots it.
+    std::atomic<bool> closeRequested{false};
     std::atomic<TunnelProtocol> protocol{TunnelProtocol::Unknown};
     std::wstring localAddress;
     std::wstring processName;
@@ -90,6 +91,7 @@ public:
     // Returns >0 bytes, 0 on normal end, -1 on error (reason in error).
     virtual int read(uint8_t* buffer, int length, CloseReason* error) = 0;
     virtual bool write(const uint8_t* data, size_t length, CloseReason* error) = 0;
+    virtual void finishUpload() = 0;
     virtual void close() = 0;
     // Wakes blocked readers/writers without sending a close frame; used by proxy stop.
     virtual void cancel() = 0;

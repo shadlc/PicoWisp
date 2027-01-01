@@ -62,7 +62,7 @@ private:
     void clientThread(Client* client);
     void handleClient(Client* client);
     void relay(SOCKET local, const std::shared_ptr<IByteStream>& remote, Client* client, uint16_t port,
-               std::wstring& failure);
+               const uint8_t* initial, size_t initialSize, std::wstring& failure);
     void log(const std::wstring& message) const;
 
     std::shared_ptr<ITunnelConnector> connector_;

@@ -1,4 +1,6 @@
 #include "browser.h"
+#include "address_history.h"
+#include <wrl/event.h>
 
 #include <objbase.h>
 #include <commctrl.h>
@@ -194,10 +196,11 @@ std::wstring userDataFolder() {
 
 class ClearHandler final : public ComHandler<ClearHandler, ICoreWebView2ClearBrowsingDataCompletedHandler> {
     HWND owner_;
+    bool cleared_;
 public:
-    explicit ClearHandler(HWND owner) : owner_(owner) {}
+    ClearHandler(HWND owner, bool cleared) : owner_(owner), cleared_(cleared) {}
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT result) override {
-        if (owner_) PostMessageW(owner_, BrowserWindow::ClearedMessage, SUCCEEDED(result), 0);
+        if (owner_) PostMessageW(owner_, BrowserWindow::ClearedMessage, cleared_ && SUCCEEDED(result), 0);
         return S_OK;
     }
 };
@@ -224,15 +227,14 @@ bool hasPrefixIgnoreCase(const std::wstring& text, const wchar_t* prefix) {
 
 }  // namespace
 
-struct BrowserWindow::Impl {
-    Impl(HINSTANCE instance, Log log) : instance_(instance), log_(std::move(log)) {
-        setDpi(GetDpiForSystem());
-        whiteBrush_ = CreateSolidBrush(pw::theme::kSurface);
-        toolbarBrush_ = CreateSolidBrush(pw::theme::kPage);
-        dividerBrush_ = CreateSolidBrush(pw::theme::kDivider);
-        disabledBrush_ = CreateSolidBrush(pw::theme::kInputDisabled);
-        errorBrush_ = CreateSolidBrush(pw::theme::kErrorBackground);
+struct BrowserWindow::Impl : std::enable_shared_from_this<BrowserWindow::Impl> {
+    static constexpr UINT kPopupClosed = WM_APP + 1;
 
+    Impl(HINSTANCE instance, Log log, Impl* parent = nullptr)
+        : instance_(instance), log_(std::move(log)), parent_(parent) {
+        setDpi(GetDpiForSystem());
+        refreshTheme();
+        if (parent_) return;
         wc_.cbSize = sizeof(wc_);
         wc_.lpfnWndProc = &Impl::windowProc;
         wc_.hInstance = instance_;
@@ -240,16 +242,24 @@ struct BrowserWindow::Impl {
         wc_.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_PICOWISP_ICON));
         wc_.hIconSm = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(IDI_PICOWISP_ICON), IMAGE_ICON,
                                                     GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
-        wc_.hbrBackground = whiteBrush_;
         wc_.lpszClassName = kBrowserClass;
         registered_ = RegisterClassExW(&wc_) != 0;
 
         WNDCLASSEXW host{};
         host.cbSize = sizeof(host);
-        host.lpfnWndProc = DefWindowProcW;
+        host.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+            if (msg == WM_ERASEBKGND) {
+                RECT client{};
+                GetClientRect(hwnd, &client);
+                auto dc = reinterpret_cast<HDC>(wp);
+                SetDCBrushColor(dc, pw::theme::kSurface);
+                FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        };
         host.hInstance = instance_;
         host.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        host.hbrBackground = whiteBrush_;
         host.lpszClassName = kHostClass;
         hostRegistered_ = RegisterClassExW(&host) != 0;
     }
@@ -306,7 +316,13 @@ struct BrowserWindow::Impl {
             SetForegroundWindow(hwnd_);
             return true;
         }
-        if (!registered_ || !hostRegistered_) return false;
+        if (!parent_) {
+            if (!registered_ || !hostRegistered_) return false;
+            ephemeral_ = p::value[p::Private] || p::value[p::ClearExit];
+            history_.open(ephemeral_ ? L"" : p::root + L"\\AddressHistory.txt");
+        } else {
+            ephemeral_ = parent_->ephemeral_;
+        }
         owner_ = owner;
         proxyHost_ = proxyHost;
         proxyPort_ = proxyPort;
@@ -348,7 +364,8 @@ struct BrowserWindow::Impl {
         ShowWindow(hwnd_, SW_SHOWNORMAL);
         UpdateWindow(hwnd_);
         SetForegroundWindow(hwnd_);
-        initWebView();
+        if (parent_) onEnvironment(++generation_, S_OK, parent_->environment_.Get());
+        else initWebView();
         return true;
     }
 
@@ -357,6 +374,42 @@ struct BrowserWindow::Impl {
     }
 
     bool isOpen() const { return hwnd_ != nullptr; }
+
+    void refreshLanguage() {
+        if (!hwnd_) return;
+        if (webview_) updateTitle(webview_.Get());
+        else SetWindowTextW(hwnd_, windowTitle());
+        setTooltips(TTM_UPDATETIPTEXTW);
+        for (auto& popup : popups_) popup->refreshLanguage();
+    }
+
+    void refreshTheme() {
+        pw::theme::replaceBrush(whiteBrush_, pw::theme::kSurface);
+        pw::theme::replaceBrush(toolbarBrush_, pw::theme::kPage);
+        pw::theme::replaceBrush(dividerBrush_, pw::theme::kDivider);
+        pw::theme::replaceBrush(disabledBrush_, pw::theme::kInputDisabled);
+        pw::theme::replaceBrush(errorBrush_, pw::theme::kErrorBackground);
+        if (!hwnd_) return;
+        pw::theme::titleBar(hwnd_);
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+        for (auto& popup : popups_) popup->refreshTheme();
+    }
+
+    void setTooltips(UINT message) {
+        if (!tooltip_) return;
+        auto updateTip = [this, message](HWND control, const wchar_t* text) {
+            TOOLINFOW info{};
+            info.cbSize = sizeof(info);
+            info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+            info.hwnd = hwnd_;
+            info.uId = reinterpret_cast<UINT_PTR>(control);
+            info.lpszText = const_cast<wchar_t*>(text);
+            SendMessageW(tooltip_, message, 0, reinterpret_cast<LPARAM>(&info));
+        };
+        updateTip(backButton_, p::tr(L"Back", L"后退"));
+        updateTip(forwardButton_, p::tr(L"Forward", L"前进"));
+        updateTip(reloadButton_, p::tr(L"Reload", L"刷新"));
+    }
 
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
         Impl* impl = nullptr;
@@ -393,6 +446,11 @@ struct BrowserWindow::Impl {
         if (message == WM_KEYDOWN && wParam == VK_RETURN) {
             if (impl) impl->navigateFromAddress();
             return 0;
+        }
+        if (message == WM_CHAR && wParam >= 32 && impl && !impl->ephemeral_) {
+            auto result = DefSubclassProc(hwnd, message, wParam, lParam);
+            impl->completeAddress();
+            return result;
         }
         if (message == WM_CHAR && (wParam == L'\r' || wParam == VK_ESCAPE)) return 0;
         if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, &Impl::addressProc, id);
@@ -477,6 +535,7 @@ struct BrowserWindow::Impl {
             case WM_COMMAND: {
                 int id = LOWORD(wParam);
                 UINT code = HIWORD(wParam);
+                if (id == IDC_ADDRESS && code == EN_CHANGE) suggestedUrl_.clear();
                 if (id == IDC_ADDRESS && (code == EN_SETFOCUS || code == EN_KILLFOCUS)) {
                     InvalidateRect(hwnd_, &addressRect_, FALSE);
                     return 0;
@@ -497,16 +556,22 @@ struct BrowserWindow::Impl {
                 }
                 return 0;
             }
+            case kPopupClosed:
+                std::erase_if(popups_, [](const auto& popup) { return !popup->isOpen(); });
+                return 0;
             case WM_CLOSE:
                 DestroyWindow(hwnd);
                 return 0;
             case WM_DESTROY:
-                if (p::value[p::BrowserSize] && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
+                if (!parent_ && p::value[p::BrowserSize] && !IsZoomed(hwnd) && !IsIconic(hwnd)) {
                     RECT r{}; GetClientRect(hwnd, &r);
                     p::write(L"BrowserWidth", std::to_wstring(r.right));
                     p::write(L"BrowserHeight", std::to_wstring(r.bottom));
                 }
+                for (auto& popup : popups_) popup->close();
+                popups_.clear();
                 releaseWebView();
+                suggestedUrl_.clear();
                 if (tooltip_) DestroyWindow(tooltip_);
                 tooltip_ = nullptr;
                 hwnd_ = nullptr;
@@ -516,7 +581,7 @@ struct BrowserWindow::Impl {
                 reloadButton_ = nullptr;
                 addressEdit_ = nullptr;
                 statusLabel_ = nullptr;
-                if (owner_) PostMessageW(owner_, BrowserWindow::ClosedMessage, 0, 0);
+                if (owner_) PostMessageW(owner_, parent_ ? kPopupClosed : BrowserWindow::ClosedMessage, 0, 0);
                 owner_ = nullptr;
                 return 0;
             default:
@@ -536,7 +601,7 @@ struct BrowserWindow::Impl {
         backButton_ = makeButton(L"\uE72B", IDC_BACK);
         forwardButton_ = makeButton(L"\uE72A", IDC_FORWARD);
         reloadButton_ = makeButton(L"\uE72C", IDC_RELOAD);
-        addressEdit_ = CreateWindowExW(0, L"EDIT", p::homepage.c_str(),
+        addressEdit_ = CreateWindowExW(0, L"EDIT", parent_ ? L"" : p::homepage.c_str(),
                                        WS_CHILD | WS_VISIBLE | ES_LEFT | ES_AUTOHSCROLL | WS_TABSTOP, 0,
                                        0, 10, 10, hwnd_,
                                        reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_ADDRESS)),
@@ -565,20 +630,7 @@ struct BrowserWindow::Impl {
         tooltip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
                                    WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT,
                                    CW_USEDEFAULT, CW_USEDEFAULT, hwnd_, nullptr, instance_, nullptr);
-        if (tooltip_) {
-            auto addTip = [this](HWND control, const wchar_t* text) {
-                TOOLINFOW info{};
-                info.cbSize = sizeof(info);
-                info.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
-                info.hwnd = hwnd_;
-                info.uId = reinterpret_cast<UINT_PTR>(control);
-                info.lpszText = const_cast<wchar_t*>(text);
-                SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&info));
-            };
-            addTip(backButton_, p::tr(L"Back", L"后退"));
-            addTip(forwardButton_, p::tr(L"Forward", L"前进"));
-            addTip(reloadButton_, p::tr(L"Reload", L"刷新"));
-        }
+        setTooltips(TTM_ADDTOOLW);
         return true;
     }
 
@@ -703,7 +755,24 @@ struct BrowserWindow::Impl {
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    void newWindow(ICoreWebView2NewWindowRequestedEventArgs* args) {
+        args->put_Handled(TRUE);
+        auto popup = std::make_shared<Impl>(instance_, log_, this);
+        if (FAILED(args->GetDeferral(&popup->deferral_))) return;
+        popup->request_ = args;
+        if (popup->open(hwnd_, proxyHost_, proxyPort_)) popups_.push_back(popup);
+        else popup->finishRequest();
+    }
+
+    void finishRequest() {
+        if (!deferral_) return;
+        auto deferral = std::move(deferral_);
+        request_.Reset();
+        deferral->Complete();
+    }
+
     void failInit(HRESULT hr) {
+        finishRequest();
         if (!hwnd_) return;
         std::wstring message = p::tr(L"WebView2 failed to start (", L"WebView2 启动失败（") + hresultText(hr) +
             p::tr(L"). Install or repair Microsoft Edge WebView2 Runtime.", L"）。请安装或修复 Microsoft Edge WebView2 运行时。");
@@ -728,8 +797,8 @@ struct BrowserWindow::Impl {
             return;
         }
         ComPtr<EnvironmentCompletedHandler> handler(new EnvironmentCompletedHandler(
-            [this, generation](HRESULT error, ICoreWebView2Environment* environment) {
-                onEnvironment(generation, error, environment);
+            [weak = weak_from_this(), generation](HRESULT error, ICoreWebView2Environment* environment) {
+                if (auto self = weak.lock()) self->onEnvironment(generation, error, environment);
             }));
         HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, userDataFolder().c_str(), nullptr,
                                                               handler.Get());
@@ -745,12 +814,12 @@ struct BrowserWindow::Impl {
         }
         environment_ = environment;
         ComPtr<ControllerCompletedHandler> handler(new ControllerCompletedHandler(
-            [this, generation](HRESULT errorCode, ICoreWebView2Controller* controller) {
-                onController(generation, errorCode, controller);
+            [weak = weak_from_this(), generation](HRESULT errorCode, ICoreWebView2Controller* controller) {
+                if (auto self = weak.lock()) self->onController(generation, errorCode, controller);
             }));
         HRESULT hr;
         // Ephemeral sessions discard their own data without deleting the normal profile.
-        if (p::value[p::Private] || p::value[p::ClearExit]) {
+        if (ephemeral_) {
             ComPtr<ICoreWebView2Environment10> env;
             ComPtr<ICoreWebView2ControllerOptions> opts;
             hr = environment_.As(&env);
@@ -776,30 +845,45 @@ struct BrowserWindow::Impl {
         }
         layout();
 
+        auto popup = Microsoft::WRL::Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+            [weak = weak_from_this(), generation](ICoreWebView2*, ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                if (auto self = weak.lock(); self && generation == self->generation_) self->newWindow(args);
+                return S_OK;
+            });
+        hr = webview_->add_NewWindowRequested(popup.Get(), &popupToken_);
+        if (FAILED(hr)) { failInit(hr); return; }
+        auto close = Microsoft::WRL::Callback<ICoreWebView2WindowCloseRequestedEventHandler>(
+            [weak = weak_from_this(), generation](ICoreWebView2*, IUnknown*) -> HRESULT {
+                if (auto self = weak.lock(); self && generation == self->generation_ && self->hwnd_)
+                    PostMessageW(self->hwnd_, WM_CLOSE, 0, 0);
+                return S_OK;
+            });
+        webview_->add_WindowCloseRequested(close.Get(), &closeToken_);
+
         ComPtr<SourceChangedHandler> source(new SourceChangedHandler(
-            [this, generation](ICoreWebView2* sender) {
-                if (generation == generation_ && hwnd_) onSourceChanged(sender);
+            [weak = weak_from_this(), generation](ICoreWebView2* sender) {
+                if (auto self = weak.lock(); self && generation == self->generation_ && self->hwnd_) self->onSourceChanged(sender);
             }));
         if (SUCCEEDED(webview_->add_SourceChanged(source.Get(), &sourceToken_))) {
             sourceTokenValid_ = true;
         }
         ComPtr<HistoryChangedHandler> history(new HistoryChangedHandler(
-            [this, generation](ICoreWebView2*) {
-                if (generation == generation_ && hwnd_) updateHistory();
+            [weak = weak_from_this(), generation](ICoreWebView2*) {
+                if (auto self = weak.lock(); self && generation == self->generation_ && self->hwnd_) self->updateHistory();
             }));
         if (SUCCEEDED(webview_->add_HistoryChanged(history.Get(), &historyToken_))) {
             historyTokenValid_ = true;
         }
         ComPtr<TitleChangedHandler> title(new TitleChangedHandler(
-            [this, generation](ICoreWebView2* sender) {
-                if (generation == generation_ && hwnd_) updateTitle(sender);
+            [weak = weak_from_this(), generation](ICoreWebView2* sender) {
+                if (auto self = weak.lock(); self && generation == self->generation_ && self->hwnd_) self->updateTitle(sender);
             }));
         if (SUCCEEDED(webview_->add_DocumentTitleChanged(title.Get(), &titleToken_))) {
             titleTokenValid_ = true;
         }
         ComPtr<NavigationCompletedHandler> completed(new NavigationCompletedHandler(
-            [this, generation](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) {
-                if (generation == generation_ && hwnd_) onNavigationCompleted(sender, args);
+            [weak = weak_from_this(), generation](ICoreWebView2* sender, ICoreWebView2NavigationCompletedEventArgs* args) {
+                if (auto self = weak.lock(); self && generation == self->generation_ && self->hwnd_) self->onNavigationCompleted(sender, args);
             }));
         if (SUCCEEDED(webview_->add_NavigationCompleted(completed.Get(), &navigationToken_))) {
             navigationTokenValid_ = true;
@@ -808,24 +892,47 @@ struct BrowserWindow::Impl {
         setToolbarEnabled(true);
         updateHistory();
         clearStatus();
+        if (request_) {
+            // WebView2 binds the opener and navigates this fresh view after the deferral completes.
+            hr = request_->put_NewWindow(webview_.Get());
+            if (FAILED(hr)) { failInit(hr); return; }
+            finishRequest();
+            return;
+        }
         webview_->Navigate(p::homepage.c_str());
         SetFocus(addressEdit_);
         SendMessageW(addressEdit_, EM_SETSEL, 0, -1);
         if (log_) log_(L"Browser opened.");
     }
 
-    void clearData() {
+    void clearData(Data kind) {
+        bool cleared = kind == Data::Cache || history_.clear();
         ComPtr<ICoreWebView2_13> view;
         ComPtr<ICoreWebView2Profile> profile;
         ComPtr<ICoreWebView2Profile2> data;
-        ComPtr<ClearHandler> handler(new ClearHandler(owner_));
+        ComPtr<ClearHandler> handler(new ClearHandler(owner_, cleared));
         if (!webview_ || FAILED(webview_.As(&view)) || FAILED(view->get_Profile(&profile)) ||
-            FAILED(profile.As(&data)) || FAILED(data->ClearBrowsingDataAll(handler.Get()))) handler->Invoke(E_FAIL);
+            FAILED(profile.As(&data))) {
+            handler->Invoke(E_FAIL);
+            return;
+        }
+        HRESULT result;
+        if (kind == Data::All) {
+            result = data->ClearBrowsingDataAll(handler.Get());
+        } else {
+            auto kinds = kind == Data::History ? COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY :
+                COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE | COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE;
+            result = data->ClearBrowsingData(kinds, handler.Get());
+        }
+        if (FAILED(result)) handler->Invoke(result);
     }
 
     void releaseWebView() {
         ++generation_;
+        finishRequest();
         if (webview_) {
+            webview_->remove_NewWindowRequested(popupToken_);
+            webview_->remove_WindowCloseRequested(closeToken_);
             if (sourceTokenValid_) webview_->remove_SourceChanged(sourceToken_);
             if (historyTokenValid_) webview_->remove_HistoryChanged(historyToken_);
             if (titleTokenValid_) webview_->remove_DocumentTitleChanged(titleToken_);
@@ -862,6 +969,13 @@ struct BrowserWindow::Impl {
             args->get_WebErrorStatus(&error);
         }
         if (success) {
+            if (!ephemeral_) {
+                LPWSTR uri = nullptr;
+                if (SUCCEEDED(sender->get_Source(&uri)) && uri) {
+                    addresses().remember(uri);
+                    CoTaskMemFree(uri);
+                }
+            }
             clearStatus();
         } else {
             showStatus(p::tr(L"Couldn't load page: ", L"无法加载网页：") + navigationErrorText(error), true);
@@ -892,9 +1006,24 @@ struct BrowserWindow::Impl {
         }
     }
 
+    AddressHistory& addresses() { return parent_ ? parent_->addresses() : history_; }
+
+    void completeAddress() {
+        DWORD start = 0, end = 0;
+        SendMessageW(addressEdit_, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+        auto prefix = controlText(addressEdit_);
+        suggestedUrl_.clear();
+        if (start != end || end != prefix.size()) return;
+        auto match = addresses().complete(prefix);
+        if (match.url.empty()) return;
+        SendMessageW(addressEdit_, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(match.suffix.c_str()));
+        SendMessageW(addressEdit_, EM_SETSEL, end, -1);
+        suggestedUrl_ = std::move(match.url);
+    }
+
     void navigateFromAddress() {
         if (!webview_ || !addressEdit_) return;
-        std::wstring url = trim(controlText(addressEdit_));
+        std::wstring url = suggestedUrl_.empty() ? trim(controlText(addressEdit_)) : suggestedUrl_;
         if (url.empty()) return;
         if (!hasPrefixIgnoreCase(url, L"http://") && !hasPrefixIgnoreCase(url, L"https://")) {
             if (url.find(L"://") != std::wstring::npos) {
@@ -910,6 +1039,14 @@ struct BrowserWindow::Impl {
 
     HINSTANCE instance_ = nullptr;
     Log log_;
+    Impl* parent_ = nullptr;
+    std::vector<std::shared_ptr<Impl>> popups_;
+    ComPtr<ICoreWebView2NewWindowRequestedEventArgs> request_;
+    ComPtr<ICoreWebView2Deferral> deferral_;
+    EventRegistrationToken popupToken_{}, closeToken_{};
+    bool ephemeral_ = false;
+    AddressHistory history_;
+    std::wstring suggestedUrl_;
     bool registered_ = false;
     bool hostRegistered_ = false;
     WNDCLASSEXW wc_{};
@@ -954,7 +1091,7 @@ struct BrowserWindow::Impl {
 };
 
 BrowserWindow::BrowserWindow(HINSTANCE instance, Log log)
-    : impl_(std::make_unique<Impl>(instance, std::move(log))) {}
+    : impl_(std::make_shared<Impl>(instance, std::move(log))) {}
 
 BrowserWindow::~BrowserWindow() = default;
 
@@ -962,11 +1099,15 @@ bool BrowserWindow::open(HWND owner, const std::wstring& proxyHost, uint16_t pro
     return impl_->open(owner, proxyHost, proxyPort);
 }
 
-void BrowserWindow::clearData() { impl_->clearData(); }
+void BrowserWindow::clearData(Data kind) { impl_->clearData(kind); }
 
 void BrowserWindow::close() { impl_->close(); }
 
 bool BrowserWindow::isOpen() const { return impl_->isOpen(); }
+
+void BrowserWindow::refreshLanguage() { impl_->refreshLanguage(); }
+
+void BrowserWindow::refreshTheme() { impl_->refreshTheme(); }
 
 namespace {
 
@@ -1059,6 +1200,16 @@ struct DocumentWindow::Impl {
     }
 
     bool visible() const { return hwnd_ && IsWindowVisible(hwnd_); }
+
+    void refreshLanguage() {
+        if (hwnd_) SetWindowTextW(hwnd_, p::tr(L"Licenses & notices", L"许可与声明"));
+    }
+
+    void refreshTheme() {
+        if (!hwnd_) return;
+        pw::theme::titleBar(hwnd_);
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+    }
 
     static std::wstring profileFolder() {
         return p::root + L"\\DocumentWebView2";
@@ -1251,3 +1402,7 @@ bool DocumentWindow::openNotices(HWND owner) {
 void DocumentWindow::close() { impl_->close(); }
 
 bool DocumentWindow::visible() const { return impl_->visible(); }
+
+void DocumentWindow::refreshLanguage() { impl_->refreshLanguage(); }
+
+void DocumentWindow::refreshTheme() { impl_->refreshTheme(); }

@@ -238,6 +238,14 @@ void service_handle_frame(uint8_t type, const uint8_t *payload, uint16_t len) {
             if (len >= 2) tcp_bridge_send(payload[0], payload + 1, (uint16_t)(len - 1u));
             break;
 
+        case PW_MSG_TCP_CONSUMED:
+            if (len == 3) tcp_bridge_consumed(payload[0], (uint16_t)(payload[1] | (payload[2] << 8)));
+            break;
+
+        case PW_MSG_TCP_FIN:
+            if (len == 1) tcp_bridge_fin(payload[0]);
+            break;
+
         case PW_MSG_TCP_CLOSE:
             if (len == 1) tcp_bridge_close(payload[0]);
             break;

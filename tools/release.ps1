@@ -1,7 +1,7 @@
 #requires -Version 7.0
 param([Parameter(Mandatory)][string]$Destination, [string]$Build = 'firmware/build-release')
 $ErrorActionPreference = 'Stop'
-$expectedVersion = '1.0.0'
+$expectedVersion = '1.0.1'
 $destinationRoot = (Resolve-Path -LiteralPath $Destination).Path
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -49,8 +49,8 @@ First install or recovery:
 1. Unplug the Pico, then hold BOOTSEL while connecting it to USB.
 2. Confirm that the RP2350 drive appears, copy $uf2Name to it, and wait for the Pico to restart and reconnect.
 
-When the Pico is already running firmware with the in-app flashing mode:
-1. Connect the Pico over USB and open the PicoWisp menu in the top-right corner of the main window or in the tray.
+When upgrading from an older protocol, use the client matching the installed firmware for these steps:
+1. Connect the Pico over USB and open the matching client's PicoWisp menu in the top-right corner of the main window or in the tray.
 2. Choose "Enter BOOTSEL mode..." and confirm. The current connection closes while the Pico restarts.
 3. Copy $uf2Name to the RP2350 drive and wait for the Pico to restart.
 

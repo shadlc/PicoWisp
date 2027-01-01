@@ -25,8 +25,18 @@ enum {
     SLOT_CLOSING,
 };
 
+// A stalled upload may still receive every byte already granted to Windows.
+typedef struct {
+    uint8_t data[2 * PW_TCP_SEND_WINDOW];
+    uint16_t len;
+    uint32_t retry_ms;
+} pending_upload_t;
+
+static pending_upload_t s_pending[3];
+
 typedef struct {
     uint8_t state;
+    pending_upload_t *pending;
     uint8_t close_reason;
     bool want_close;
     bool abort_pcb;
@@ -35,8 +45,10 @@ typedef struct {
     bool timing_pending;
     uint32_t phase_us, open_mark;
     pw_open_timing_t timing;
-    bool dns_pending;
-    bool orphaned;
+    uintptr_t dns_token;
+    uint16_t download_credit;
+    bool fin_pending;
+    bool fin_sent;
     bool remote_eof;
     uint8_t id;
     bool output_pending;
@@ -51,9 +63,11 @@ typedef struct {
     uint16_t rx_len;
 } tcp_slot_t;
 
+static uintptr_t s_dns_generation;
 static tcp_slot_t s_slots[PW_TCP_MAX_CONNECTIONS];
 // Credit cannot be revoked once sent. Bound the extra outstanding data globally.
 static tcp_slot_t *s_extra_owner;
+_Static_assert(PW_DOWNLOAD_WINDOW >= TCP_WND && PW_DOWNLOAD_WINDOW <= UINT16_MAX, "Invalid download window");
 _Static_assert(2 * PW_TCP_SEND_WINDOW <= TCP_SND_BUF, "Extra credit must fit lwIP");
 // Track allocated slots, including pending DNS and deferred close notifications.
 static uint32_t s_allocated[(PW_TCP_MAX_CONNECTIONS + 31u) / 32u];
@@ -112,7 +126,13 @@ static void release_ring(tcp_slot_t *c) {
     c->rx_len = 0;
 }
 
+static void release_upload(tcp_slot_t *c) {
+    if (c->pending) c->pending->len = 0;
+    c->pending = NULL;
+}
+
 static void slot_reset(tcp_slot_t *c) {
+    release_upload(c);
     if (s_extra_owner == c) s_extra_owner = NULL;
     s_allocated[c->id / 32u] &= ~(1u << (c->id % 32u));
     release_ring(c);
@@ -184,6 +204,7 @@ static void detach_and_close_pcb(tcp_slot_t *c, bool abort_connection) {
 }
 
 static void finish_slot(tcp_slot_t *c, uint8_t reason) {
+    release_upload(c);
     c->state = SLOT_CLOSING;
     c->pcb = NULL;
     c->want_close = false;
@@ -191,7 +212,7 @@ static void finish_slot(tcp_slot_t *c, uint8_t reason) {
     c->target_notify_pending = false;
     c->credit_pending = 0;
     c->remote_eof = false;
-    c->dns_pending = false;
+    c->dns_token = 0;
     release_ring(c);
     c->close_reason = reason;
 
@@ -213,10 +234,16 @@ static err_t tcp_connected_cb(void *arg, struct tcp_pcb *pcb, err_t err) {
     c->state = SLOT_OPEN;
     c->deadline_ms = 0;
     c->credit_available = PW_TCP_SEND_WINDOW;
+    c->download_credit = PW_DOWNLOAD_WINDOW;
     c->credit_pending = 0;
     c->open_notify_pending = true;
     c->target_notify_pending = true;
     return ERR_OK;
+}
+
+// Reserve room for a full advertised TCP window so stalled downloads release their rings.
+static uint16_t withheld(const tcp_slot_t *c) {
+    return c->download_credit < TCP_WND ? (uint16_t)(TCP_WND - c->download_credit) : 0;
 }
 
 static bool send_rx_chunk(tcp_slot_t *c, uint16_t chunk) {
@@ -231,7 +258,10 @@ static bool send_rx_chunk(tcp_slot_t *c, uint16_t chunk) {
     ++perf[PW_frames];
     perf[PW_out_B] += chunk;
     rx_consume(c, chunk);
-    tcp_recved(c->pcb, chunk);
+    uint16_t before = withheld(c);
+    c->download_credit -= chunk;
+    uint16_t accepted = (uint16_t)(chunk + before - withheld(c));
+    if (accepted && c->pcb) tcp_recved(c->pcb, accepted);
     return true;
 }
 
@@ -244,6 +274,14 @@ static err_t tcp_recv_cb(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
     }
     if (p == NULL) {
         c->remote_eof = true;
+        if (c->fin_sent) {
+            // lwIP owns the closing PCB. Only the buffered response remains.
+            tcp_arg(pcb, NULL);
+            tcp_recv(pcb, NULL);
+            tcp_sent(pcb, NULL);
+            tcp_err(pcb, NULL);
+            c->pcb = NULL;
+        }
         return ERR_OK;
     }
     if (c->want_close || c->remote_eof) {
@@ -301,13 +339,10 @@ static void tcp_err_cb(void *arg, err_t err) {
 
 static void tcp_dns_cb(const char *name, const ip_addr_t *ipaddr, void *arg) {
     (void)name;
-    tcp_slot_t *c = (tcp_slot_t *)arg;
-    if (c == NULL || c->state != SLOT_RESOLVING) return;
-    c->dns_pending = false;
-    if (c->orphaned) {
-        slot_reset(c);
-        return;
-    }
+    uintptr_t token = (uintptr_t)arg;
+    tcp_slot_t *c = &s_slots[token & 0xffu];
+    if (c->state != SLOT_RESOLVING || c->dns_token != token) return;
+    c->dns_token = 0;
     if (ipaddr == NULL) {
         mark_failure(c, PW_TCP_CLOSE_DNS, false);
         return;
@@ -347,6 +382,7 @@ static pw_tcp_close_reason_t begin_connect(tcp_slot_t *c) {
 
 void tcp_bridge_init(void) {
     s_extra_owner = NULL;
+    memset(s_pending, 0, sizeof(s_pending));
     memset(s_slots, 0, sizeof(s_slots));
     memset(s_allocated, 0, sizeof(s_allocated));
     s_free_count = PW_TCP_RX_RINGS;
@@ -379,25 +415,64 @@ pw_tcp_close_reason_t tcp_bridge_open(uint8_t id, const char *host, uint16_t por
 
     c->state = SLOT_RESOLVING;
     c->deadline_ms = sys_now() + device_settings_current()->tcp_seconds * 1000u;
-    err_t err = dns_gethostbyname(host, &c->target_ip, tcp_dns_cb, c);
+    // lwIP can complete a lookup after cancellation and slot reuse.
+    c->dns_token = (++s_dns_generation << 8) | id;
+    err_t err = dns_gethostbyname(host, &c->target_ip, tcp_dns_cb, (void *)c->dns_token);
     if (err == ERR_OK) {
         pw_tcp_close_reason_t result = begin_connect(c);
         if (result != PW_TCP_CLOSE_NORMAL) slot_reset(c);
         return result;
     }
     if (err == ERR_INPROGRESS) {
-        c->dns_pending = true;
         return PW_TCP_CLOSE_NORMAL;
     }
     slot_reset(c);
     return PW_TCP_CLOSE_DNS;
 }
 
+static void queue_upload(tcp_slot_t *c, const uint8_t *data, uint16_t len) {
+    if (!c->pending) {
+        for (unsigned i = 0; i < sizeof(s_pending) / sizeof(s_pending[0]); ++i) {
+            if (s_pending[i].len) continue;
+            c->pending = &s_pending[i];
+            c->pending->retry_ms = sys_now() + 10u;
+            break;
+        }
+    }
+    pending_upload_t *p = c->pending;
+    if (!p || len > sizeof(p->data) - p->len) {
+        mark_failure(c, PW_TCP_CLOSE_MEMORY, true);
+        return;
+    }
+    memcpy(p->data + p->len, data, len);
+    p->len += len;
+}
+
+static void flush_upload(tcp_slot_t *c) {
+    pending_upload_t *p = c->pending;
+    if ((int32_t)(sys_now() - p->retry_ms) < 0) return;
+    uint16_t len = p->len > PW_MAX_TCP_DATA ? PW_MAX_TCP_DATA : p->len;
+    err_t err = tcp_write(c->pcb, p->data, len, TCP_WRITE_FLAG_COPY);
+    if (err == ERR_MEM) {
+        p->retry_ms = sys_now() + 10u;
+        return;
+    }
+    if (err != ERR_OK) {
+        mark_failure(c, PW_TCP_CLOSE_SEND_FAILED, true);
+        return;
+    }
+    perf[PW_up_B] += len;
+    p->len -= len;
+    if (p->len) memmove(p->data, p->data + len, p->len);
+    else release_upload(c);
+    tcp_output(c->pcb);
+}
+
 void tcp_bridge_send(uint8_t id, const uint8_t *data, uint16_t len) {
     if (id >= PW_TCP_MAX_CONNECTIONS || len == 0) return;
     tcp_slot_t *c = &s_slots[id];
     if (c->state != SLOT_OPEN || c->pcb == NULL || c->want_close) return;
-    if (len > c->credit_available) {
+    if (c->fin_sent || c->fin_pending || len > c->credit_available) {
         mark_failure(c, PW_TCP_CLOSE_PROTOCOL, true);
         return;
     }
@@ -405,12 +480,18 @@ void tcp_bridge_send(uint8_t id, const uint8_t *data, uint16_t len) {
     uint8_t flags = TCP_WRITE_FLAG_COPY;
     bool defer = !c->output_pending && len == PW_MAX_TCP_DATA && c->credit_available >= 2u * len;
     if (defer) flags |= TCP_WRITE_FLAG_MORE;
-    if (tcp_write(c->pcb, data, len, flags) != ERR_OK) {
-        ++perf[PW_write_fail];
-        mark_failure(c, PW_TCP_CLOSE_SEND_FAILED, true);
+    c->credit_available -= len;
+    if (c->pending) {
+        queue_upload(c, data, len);
         return;
     }
-    c->credit_available = (uint16_t)(c->credit_available - len);
+    err_t err = tcp_write(c->pcb, data, len, flags);
+    if (err != ERR_OK) {
+        ++perf[PW_write_fail];
+        if (err == ERR_MEM) queue_upload(c, data, len);
+        else mark_failure(c, PW_TCP_CLOSE_SEND_FAILED, true);
+        return;
+    }
     perf[PW_up_B] += len;
     if (!c->credit_available) {
         ++perf[PW_no_credit];
@@ -427,6 +508,26 @@ void tcp_bridge_send(uint8_t id, const uint8_t *data, uint16_t len) {
         return;
     }
     tcp_output(c->pcb);
+}
+
+void tcp_bridge_consumed(uint8_t id, uint16_t bytes) {
+    if (id >= PW_TCP_MAX_CONNECTIONS) return;
+    tcp_slot_t *c = &s_slots[id];
+    if (c->state != SLOT_OPEN) return;
+    if (bytes > PW_DOWNLOAD_WINDOW - c->download_credit) {
+        mark_failure(c, PW_TCP_CLOSE_PROTOCOL, true);
+        return;
+    }
+    uint16_t before = withheld(c);
+    c->download_credit += bytes;
+    uint16_t accepted = (uint16_t)(before - withheld(c));
+    if (accepted && c->pcb) tcp_recved(c->pcb, accepted);
+}
+
+void tcp_bridge_fin(uint8_t id) {
+    if (id >= PW_TCP_MAX_CONNECTIONS) return;
+    tcp_slot_t *c = &s_slots[id];
+    if (c->state == SLOT_OPEN && !c->fin_sent) c->fin_pending = true;
 }
 
 void tcp_bridge_close(uint8_t id) {
@@ -451,9 +552,7 @@ void tcp_bridge_abort_all(pw_tcp_close_reason_t reason) {
         c->open_notify_pending = false;
         c->target_notify_pending = false;
         c->credit_pending = 0;
-        // Keep a pending DNS lookup alive until lwIP releases it; the tick
-        // completes the close after the callback clears dns_pending.
-        c->abort_pcb = !(c->state == SLOT_RESOLVING && c->dns_pending);
+        c->abort_pcb = true;
     }
 }
 
@@ -461,13 +560,6 @@ void tcp_bridge_on_link_lost(void) {
     for (uint8_t i = 0; i < PW_TCP_MAX_CONNECTIONS; ++i) {
         tcp_slot_t *c = &s_slots[i];
         if (c->state == SLOT_FREE) continue;
-        if (c->state == SLOT_RESOLVING && c->dns_pending) {
-            // lwIP will still call the DNS callback with this slot pointer.
-            c->orphaned = true;
-            c->want_close = true;
-            c->abort_pcb = false;
-            continue;
-        }
         if (c->pcb != NULL) detach_and_close_pcb(c, true);
         slot_reset(c);
     }
@@ -501,12 +593,9 @@ void tcp_bridge_tick(void) {
             continue;
         }
 
-        if (c->state == SLOT_RESOLVING && c->dns_pending) {
-            if (!c->want_close &&
-                (int32_t)(sys_now() - c->deadline_ms) >= 0) {
-                mark_failure(c, PW_TCP_CLOSE_TIMEOUT, false);
-            }
-            continue;
+        if (c->state == SLOT_RESOLVING && !c->want_close &&
+            (int32_t)(sys_now() - c->deadline_ms) >= 0) {
+            mark_failure(c, PW_TCP_CLOSE_TIMEOUT, false);
         }
 
         if (c->state == SLOT_CONNECTING && c->pcb && c->pcb->nrtx > c->timing.syn_retries)
@@ -522,7 +611,7 @@ void tcp_bridge_tick(void) {
             continue;
         }
 
-        if (c->state != SLOT_OPEN || c->pcb == NULL) continue;
+        if (c->state != SLOT_OPEN) continue;
 
         if (c->open_notify_pending) {
             uint8_t payload[3] = {
@@ -556,6 +645,17 @@ void tcp_bridge_tick(void) {
             c->timing.dequeue_us = time_us_32() - c->phase_us;
             link_send(PW_MSG_OPEN_TIMING, (const uint8_t *)&c->timing, sizeof(c->timing));
         }
+        if (c->pending) flush_upload(c);
+        if (c->want_close) continue;
+        if (c->fin_pending && !c->pending && !c->remote_eof) {
+            if (tcp_shutdown(c->pcb, 0, 1) != ERR_OK) {
+                mark_failure(c, PW_TCP_CLOSE_SEND_FAILED, true);
+                continue;
+            }
+            c->fin_pending = false;
+            c->fin_sent = true;
+            c->output_pending = false;
+        }
         if (c->output_pending && (int32_t)(sys_now() - c->deadline_ms) >= 0) {
             c->output_pending = false;
             tcp_output(c->pcb);
@@ -578,8 +678,9 @@ void tcp_bridge_tick(void) {
         unsigned reserve = PW_LINK_TX_BUF_SIZE / 2u;
         unsigned burst = 2;
         if (c->rx_len <= PW_MAX_TCP_DATA) reserve -= PW_FRAME_OVERHEAD + 1u + PW_MAX_TCP_DATA;
-        while (c->rx_len != 0) {
+        while (c->rx_len != 0 && c->download_credit) {
             uint16_t chunk = c->rx_len > PW_MAX_TCP_DATA ? PW_MAX_TCP_DATA : c->rx_len;
+            if (chunk > c->download_credit) chunk = c->download_credit;
             // Do not fragment a frame just because the USB queue or ring is near its end.
             if (link_tx_free() < reserve + PW_FRAME_OVERHEAD + 1u + chunk) {
                 blocked = true;
@@ -590,7 +691,8 @@ void tcp_bridge_tick(void) {
             if (--burst == 0) break;
         }
 
-        if (c->remote_eof && c->rx_len == 0 && !c->want_close) {
+        if (c->remote_eof && c->rx_len == 0 && !c->pending && !c->want_close) {
+            if (c->pcb && withheld(c)) tcp_recved(c->pcb, withheld(c));
             mark_failure(c, PW_TCP_CLOSE_NORMAL, false);
         }
     }

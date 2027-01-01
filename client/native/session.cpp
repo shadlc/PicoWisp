@@ -168,6 +168,7 @@ int PicoStream::read(uint8_t* buffer, int length, CloseReason* error) {
     if (length <= 0) return 0;
     std::unique_lock<std::mutex> lock(mu_);
     for (;;) {
+        if (cancelled_) return 0;
         if (currentOffset_ < current_.size()) {
             size_t available = current_.size() - currentOffset_;
             size_t count = std::min(static_cast<size_t>(length), available);
@@ -177,6 +178,16 @@ int PicoStream::read(uint8_t* buffer, int length, CloseReason* error) {
                 current_.clear();
                 currentOffset_ = 0;
             }
+            consumed_ += static_cast<uint16_t>(count);
+            if (consumed_ >= kDownloadWindow / 4 && !remoteClosed_ && !linkLost_ && !localClosed_) {
+                uint8_t payload[3] = {static_cast<uint8_t>(id_)};
+                writeLE16(payload + 1, consumed_);
+                consumed_ = 0;
+                lock.unlock();
+                if (auto owner = owner_.lock()) {
+                    owner->writeFrames(encodeFrame(MessageType::TcpConsumed, payload, sizeof(payload)), this);
+                }
+            }
             return static_cast<int>(count);
         }
         if (!incoming_.empty()) {
@@ -185,7 +196,6 @@ int PicoStream::read(uint8_t* buffer, int length, CloseReason* error) {
             currentOffset_ = 0;
             continue;
         }
-        if (cancelled_) return 0;
         if (linkLost_) {
             if (error != nullptr) *error = CloseReason::Aborted;
             return -1;
@@ -248,13 +258,21 @@ bool PicoStream::write(const uint8_t* data, size_t length, CloseReason* error) {
             std::lock_guard<std::mutex> lock(owner->stateMu_);
             owner->upload_.credit.add(waited);
         }
-        if (!owner->sendTcpData(id_, data + offset, static_cast<size_t>(take))) {
+        auto batch = encodeTcpBatch(id_, data + offset, static_cast<size_t>(take), owner->maxTcpData());
+        if (!owner->writeFrames(batch, this, true)) {
             if (error != nullptr) *error = CloseReason::Aborted;
             return false;
         }
         offset += static_cast<size_t>(take);
     }
     return true;
+}
+
+void PicoStream::finishUpload() {
+    if (auto owner = owner_.lock()) {
+        uint8_t id = static_cast<uint8_t>(id_);
+        owner->writeFrames(encodeFrame(MessageType::TcpFin, &id, 1), this);
+    }
 }
 
 void PicoStream::close() {
@@ -267,7 +285,10 @@ void PicoStream::close() {
         cv_.notify_all();
     }
     if (sendClose) {
-        if (auto owner = owner_.lock()) owner->sendTcpClose(id_);
+        if (auto owner = owner_.lock()) {
+            uint8_t id = static_cast<uint8_t>(id_);
+            owner->writeFrames(encodeFrame(MessageType::TcpClose, &id, 1), this);
+        }
     }
 }
 
@@ -541,15 +562,21 @@ bool PicoSession::sendFrame(MessageType type, const uint8_t* payload, size_t len
     return writeFrames(encodeFrame(type, payload, length));
 }
 
-bool PicoSession::writeFrames(const std::vector<uint8_t>& frame, int stream) {
+bool PicoSession::writeFrames(const std::vector<uint8_t>& frame, const PicoStream* stream, bool upload) {
     auto queued = Clock::now(), started = queued, finished = queued;
     bool ok = false;
     {
         // Let only one bulk writer compete with control frames and small requests.
         std::unique_lock<std::mutex> bulk(bulkMu_, std::defer_lock);
-        if (stream >= 0 && frame.size() > kMaxPayload + kOverhead) bulk.lock();
+        if (upload && frame.size() > kMaxPayload + kOverhead) bulk.lock();
         std::unique_lock<std::mutex> lock(wireMu_);
         wireCv_.wait(lock, [&] { return !writing_[0] || !writing_[1] || !open_.load(); });
+        // A replacement's OPEN must acquire wireMu_ after this identity check and submission.
+        if (stream) {
+            std::lock_guard<std::mutex> state(stateMu_);
+            size_t id = stream->id_;
+            if (id >= streams_.size() || streams_[id].get() != stream) return false;
+        }
         if (open_.load() && !closing_.load() && serial_ != INVALID_HANDLE_VALUE) {
             // Submit in wire order, but let another stream queue while this write completes.
             int slot = writing_[0] ? 1 : 0;
@@ -575,9 +602,9 @@ bool PicoSession::writeFrames(const std::vector<uint8_t>& frame, int stream) {
             wireCv_.notify_all();
         }
     }
-    if (ok && stream >= 0) {
+    if (ok && upload) {
         std::lock_guard<std::mutex> lock(stateMu_);
-        upload_.slots.set(stream);
+        upload_.slots.set(stream->id_);
         upload_.queue.add(elapsedUs(queued, started));
         upload_.write.add(elapsedUs(started, finished));
     }
@@ -972,15 +999,22 @@ bool PicoSession::scanNetworks(std::vector<WifiNetwork>& networks, std::wstring&
     return ok;
 }
 
-bool PicoSession::sendTcpData(int id, const uint8_t* data, size_t length) {
-    if (length == 0 || id < 0 || id > 255) return true;
-    // Serialize one credit-limited burst in a single overlapped write, without waiting for more data.
-    return writeFrames(encodeTcpBatch(id, data, length, maxTcpData()), id);
-}
-
-bool PicoSession::sendTcpClose(int id) {
-    uint8_t payload[1] = {static_cast<uint8_t>(id & 0xFF)};
-    return sendFrame(MessageType::TcpClose, payload, 1);
+void PicoSession::closeConnections(const std::vector<uint64_t>& serials) {
+    std::vector<std::shared_ptr<PicoStream>> closing;
+    {
+        std::lock_guard<std::mutex> lock(stateMu_);
+        for (size_t i = 0; i < tunnels_.size() && i < streams_.size(); ++i) {
+            const auto& tunnel = tunnels_[i];
+            if (!streams_[i] || !tunnel.opened ||
+                std::find(serials.begin(), serials.end(), tunnel.serial) == serials.end()) continue;
+            if (tunnel.activity) tunnel.activity->closeRequested = true;
+            closing.push_back(streams_[i]);
+        }
+    }
+    for (const auto& stream : closing) {
+        stream->cancel();
+        stream->close();
+    }
 }
 
 std::shared_ptr<IByteStream> PicoSession::connect(const std::string& host, uint16_t port,
@@ -1030,7 +1064,7 @@ std::shared_ptr<IByteStream> PicoSession::connect(const std::string& host, uint1
     payload[3] = static_cast<uint8_t>(host.size());
     std::copy(host.begin(), host.end(), payload.begin() + 4);
     payload[4 + host.size()] = 0;
-    if (!sendFrame(MessageType::TcpOpen, payload.data(), payload.size())) {
+    if (!writeFrames(encodeFrame(MessageType::TcpOpen, payload.data(), payload.size()), stream.get())) {
         // The stream stays in the table until the firmware's close frame or link loss.
         if (cancel != nullptr && cancel->load()) stream->cancel();
         setError(CloseReason::Aborted);

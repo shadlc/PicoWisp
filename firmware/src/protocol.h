@@ -6,9 +6,10 @@
 // USB CDC carries binary frames:
 //   A5 5A | version u8 | type u8 | length u16le | payload | crc16 u16le
 // CRC-16/CCITT-FALSE covers version, type, length and payload.
-#define PW_PROTOCOL_VERSION             1u
+#define PW_PROTOCOL_VERSION             2u
 #define PW_FRAME_HEADER_SIZE            6u
 #define PW_FRAME_OVERHEAD               (PW_FRAME_HEADER_SIZE + 2u)
+#define PW_DOWNLOAD_WINDOW              32768u
 #define PW_MAX_PAYLOAD                  1024u
 #define PW_MAX_TCP_DATA                 (PW_MAX_PAYLOAD - 1u)
 
@@ -24,6 +25,8 @@ enum {
     PW_MSG_TCP_CLOSE                = 0x08,
     PW_MSG_SET_SETTINGS             = 0x09,
     PW_MSG_BOOTSEL                  = 0x0A,
+    PW_MSG_TCP_CONSUMED             = 0x0B, // ID and consumed download bytes (u16le)
+    PW_MSG_TCP_FIN                  = 0x0C, // End upload, keep receiving
 
     // Pico -> PC
     PW_MSG_HELLO_REPLY              = 0x81,

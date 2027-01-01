@@ -40,7 +40,8 @@ inline std::wstring perfRow(const std::vector<uint8_t>& payload, BufferPeaks* pe
     return row;
 }
 
-constexpr uint8_t kProtocolVersion = 1;
+constexpr uint8_t kProtocolVersion = 2;
+constexpr size_t kDownloadWindow = 32768;
 constexpr size_t kHeaderSize = 6;
 constexpr size_t kOverhead = kHeaderSize + 2;
 constexpr size_t kMaxPayload = 1024;
@@ -63,6 +64,8 @@ enum class MessageType : uint8_t {
     TcpClose = 0x08,
     SetSettings = 0x09,
     Bootsel = 0x0A,
+    TcpConsumed = 0x0B,
+    TcpFin = 0x0C,
 
     HelloReply = 0x81,
     Status = 0x82,
